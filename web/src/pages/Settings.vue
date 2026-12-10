@@ -303,6 +303,11 @@ onMounted(() => {
               <input type="number" v-model.number="form.log_retention_days" min="1" max="365" />
             </div>
           </div>
+          <div class="hint" style="margin-top: 10px">
+            ffmpeg：
+            <span v-if="state.media?.ok" class="ok">{{ state.media.version }}</span>
+            <span v-else class="bad">未找到，无法录制</span>
+          </div>
         </div>
 
         <div class="card" v-show="section === 'network'">

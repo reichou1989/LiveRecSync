@@ -49,8 +49,8 @@ function fmtUptime(s) {
     </div>
     <div class="stat">
       <div class="label">录制中</div>
-      <div class="value">0</div>
-      <div class="sub">本地录制将在 M1 后半段接入</div>
+      <div class="value">{{ rooms.filter((r) => r.recording).length }}</div>
+      <div class="sub">远程录制在 M2 接入</div>
     </div>
   </div>
 

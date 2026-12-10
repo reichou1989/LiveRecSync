@@ -86,6 +86,26 @@ async function check(r) {
   }
 }
 
+async function start(r) {
+  try {
+    const res = await post('api/rooms/' + r.id + '/start', {})
+    notify('开始录制（会话 ' + res.session_id + '）')
+    await loadRooms()
+  } catch (e) {
+    notify(e.message)
+  }
+}
+
+async function stop(r) {
+  try {
+    await post('api/rooms/' + r.id + '/stop', {})
+    notify('已停止录制')
+    await loadRooms()
+  } catch (e) {
+    notify(e.message)
+  }
+}
+
 async function toggle(r) {
   try {
     await put('api/rooms/' + r.id, {
@@ -141,8 +161,12 @@ function platformName(id) {
             <td class="mono">{{ r.room_id }}</td>
             <td>{{ r.mode === 'remote' ? '远程 VPS' : 'NAS 本地' }}</td>
             <td>{{ r.priority }}</td>
-            <td><span class="tag" :class="r.enabled ? 'ok' : ''">{{ r.enabled ? '已启用' : '已停用' }}</span></td>
             <td>
+              <span class="tag" :class="r.recording ? 'ok' : ''">{{ r.recording ? '录制中' : (r.enabled ? '已启用' : '已停用') }}</span>
+            </td>
+            <td>
+              <button v-if="r.recording" class="btn small" @click="stop(r)">停止录制</button>
+              <button v-else class="btn small" @click="start(r)">开始录制</button>
               <button class="btn small" @click="check(r)">检查</button>
               <button class="btn small" @click="openEdit(r)">编辑</button>
               <button class="btn small" @click="toggle(r)">{{ r.enabled ? '停用' : '启用' }}</button>

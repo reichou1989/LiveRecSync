@@ -286,3 +286,94 @@ func boolInt(b bool) int {
 	}
 	return 0
 }
+
+// ---------- recording sessions and files ----------
+
+func (s *Store) AddSession(roomID int64, platform, anchor, mode string) (int64, error) {
+	res, err := s.db.Exec(`INSERT INTO sessions(room_id, platform, anchor_name, started_at, mode, state)
+		VALUES(?,?,?,?,?,'recording')`, roomID, platform, anchor, time.Now().Unix(), mode)
+	if err != nil {
+		return 0, err
+	}
+	return res.LastInsertId()
+}
+
+func (s *Store) CloseSession(id int64, bytes int64, note string) error {
+	_, err := s.db.Exec(`UPDATE sessions SET state='closed', ended_at=?, bytes=?, note=? WHERE id=?`,
+		time.Now().Unix(), bytes, note, id)
+	return err
+}
+
+func (s *Store) AddFile(sessionID int64, path string, startAt, endAt, size int64, duration int, kind string) (int64, error) {
+	res, err := s.db.Exec(`INSERT INTO files(session_id, path, start_at, end_at, size, duration, kind)
+		VALUES(?,?,?,?,?,?,?)`, sessionID, path, startAt, endAt, size, duration, kind)
+	if err != nil {
+		return 0, err
+	}
+	return res.LastInsertId()
+}
+
+func (s *Store) UpdateFilePath(id int64, path string) error {
+	_, err := s.db.Exec(`UPDATE files SET path=? WHERE id=?`, path, id)
+	return err
+}
+
+func (s *Store) Sessions(limit int) ([]model.Session, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	rows, err := s.db.Query(`SELECT id, room_id, platform, anchor_name, started_at, ended_at, mode, state, bytes, note
+		FROM sessions ORDER BY id DESC LIMIT ?`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []model.Session
+	for rows.Next() {
+		var v model.Session
+		if err := rows.Scan(&v.ID, &v.RoomID, &v.Platform, &v.AnchorName, &v.StartedAt, &v.EndedAt, &v.Mode, &v.State, &v.Bytes, &v.Note); err != nil {
+			return nil, err
+		}
+		out = append(out, v)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) FilesBySession(sessionID int64) ([]model.File, error) {
+	rows, err := s.db.Query(`SELECT id, session_id, path, start_at, end_at, size, duration, kind
+		FROM files WHERE session_id=? ORDER BY start_at, id`, sessionID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []model.File
+	for rows.Next() {
+		var f model.File
+		if err := rows.Scan(&f.ID, &f.SessionID, &f.Path, &f.StartAt, &f.EndAt, &f.Size, &f.Duration, &f.Kind); err != nil {
+			return nil, err
+		}
+		out = append(out, f)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) FileByID(id int64) (*model.File, error) {
+	var f model.File
+	err := s.db.QueryRow(`SELECT id, session_id, path, start_at, end_at, size, duration, kind FROM files WHERE id=?`, id).
+		Scan(&f.ID, &f.SessionID, &f.Path, &f.StartAt, &f.EndAt, &f.Size, &f.Duration, &f.Kind)
+	if err != nil {
+		return nil, err
+	}
+	return &f, nil
+}
+
+func (s *Store) LastFileOfSession(sessionID int64) (*model.File, error) {
+	var f model.File
+	err := s.db.QueryRow(`SELECT id, session_id, path, start_at, end_at, size, duration, kind
+		FROM files WHERE session_id=? ORDER BY start_at DESC, id DESC LIMIT 1`, sessionID).
+		Scan(&f.ID, &f.SessionID, &f.Path, &f.StartAt, &f.EndAt, &f.Size, &f.Duration, &f.Kind)
+	if err != nil {
+		return nil, err
+	}
+	return &f, nil
+}

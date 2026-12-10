@@ -17,8 +17,10 @@ import (
 	"time"
 
 	"liverecsync/internal/deps"
+	"liverecsync/internal/media"
 	"liverecsync/internal/model"
 	"liverecsync/internal/platform"
+	"liverecsync/internal/recorder"
 	"liverecsync/internal/resolve"
 	"liverecsync/internal/secret"
 	"liverecsync/internal/store"
@@ -54,6 +56,8 @@ type Server struct {
 	Box      *secret.Box
 	Resolver *resolve.Resolver
 	Deps     *deps.Manager
+	Rec      *recorder.Manager
+	Tools    media.Tools
 	Started  time.Time
 
 	hysteriaMu     sync.Mutex
@@ -77,6 +81,12 @@ func (s *Server) Routes() *http.ServeMux {
 	mux.HandleFunc("POST /api/deps/ytdlp/check", s.handleCheckYtdlp)
 	mux.HandleFunc("POST /api/deps/hysteria/check", s.handleCheckHysteria)
 	mux.HandleFunc("GET /api/diagnose/auth", s.handleDiagnoseAuth)
+	mux.HandleFunc("GET /api/media", s.handleMedia)
+	mux.HandleFunc("GET /api/sessions", s.handleSessions)
+	mux.HandleFunc("GET /api/files/{id}/download", s.handleFileDownload)
+	mux.HandleFunc("POST /api/rooms/{id}/start", s.handleStartRoom)
+	mux.HandleFunc("POST /api/rooms/{id}/stop", s.handleStopRoom)
+	mux.HandleFunc("POST /api/debug/record", s.handleDebugRecord)
 	return mux
 }
 
@@ -108,16 +118,28 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 
 // ---------- rooms ----------
 
+type roomOut struct {
+	model.Room
+	Recording bool  `json:"recording"`
+	SessionID int64 `json:"session_id"`
+}
+
 func (s *Server) handleRooms(w http.ResponseWriter, r *http.Request) {
 	rooms, err := s.Store.Rooms()
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	if rooms == nil {
-		rooms = []model.Room{}
+	out := make([]roomOut, 0, len(rooms))
+	for _, v := range rooms {
+		o := roomOut{Room: v}
+		if s.Rec != nil {
+			o.Recording = s.Rec.IsRecording(v.ID)
+			o.SessionID = s.Rec.SessionID(v.ID)
+		}
+		out = append(out, o)
 	}
-	writeJSON(w, http.StatusOK, rooms)
+	writeJSON(w, http.StatusOK, out)
 }
 
 type parseReq struct {
@@ -652,6 +674,157 @@ func (s *Server) callOpenAPI(reqName string) (map[string]any, error) {
 		out["body"] = string(b)
 	}
 	return out, nil
+}
+
+
+// ---------- local recording ----------
+
+func (s *Server) handleMedia(w http.ResponseWriter, r *http.Request) {
+	settings, _ := s.Store.Settings()
+	active := map[int64]int64{}
+	if s.Rec != nil {
+		active = s.Rec.Active()
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ffmpeg":  s.Tools.FFmpeg,
+		"ffprobe": s.Tools.FFprobe,
+		"ok":      s.Tools.Available(),
+		"version": s.Tools.Version(),
+		"storage": s.effectiveStorage(settings),
+		"active":  active,
+	})
+}
+
+type sessionOut struct {
+	model.Session
+	Files []model.File `json:"files"`
+}
+
+func (s *Server) handleSessions(w http.ResponseWriter, r *http.Request) {
+	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	sessions, err := s.Store.Sessions(limit)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	out := make([]sessionOut, 0, len(sessions))
+	for _, v := range sessions {
+		files, _ := s.Store.FilesBySession(v.ID)
+		if files == nil {
+			files = []model.File{}
+		}
+		out = append(out, sessionOut{Session: v, Files: files})
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (s *Server) handleFileDownload(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "文件 ID 不正确")
+		return
+	}
+	f, err := s.Store.FileByID(id)
+	if err != nil {
+		writeError(w, http.StatusNotFound, "文件不存在")
+		return
+	}
+	root := s.Cfg.StorageDir
+	if rel, e := filepath.Rel(root, f.Path); e != nil || strings.HasPrefix(rel, "..") {
+		writeError(w, http.StatusForbidden, "文件不在存储目录内")
+		return
+	}
+	if _, e := os.Stat(f.Path); e != nil {
+		writeError(w, http.StatusNotFound, "文件已被移动或删除")
+		return
+	}
+	w.Header().Set("Content-Type", "video/mp4")
+	http.ServeFile(w, r, f.Path)
+}
+
+func (s *Server) handleStartRoom(w http.ResponseWriter, r *http.Request) {
+	if s.Rec == nil {
+		writeError(w, http.StatusServiceUnavailable, "录制模块未启用")
+		return
+	}
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "房间 ID 不正确")
+		return
+	}
+	room, err := s.Store.Room(id)
+	if err != nil {
+		writeError(w, http.StatusNotFound, "直播间不存在")
+		return
+	}
+	res := s.resolveFor(r.Context(), room.Platform, room.URL)
+	if res.Error != "" {
+		writeError(w, http.StatusBadGateway, "解析失败："+res.Error)
+		return
+	}
+	if !res.Live {
+		writeError(w, http.StatusConflict, "直播间未开播")
+		return
+	}
+	ua := ""
+	if v, ok := res.Headers["User-Agent"]; ok {
+		ua = v
+	}
+	settings, _ := s.Store.Settings()
+	sess, err := s.Rec.Start(*room, res.StreamURL, res.Headers, ua, settings.SegmentMinutes)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "session_id": sess.ID})
+}
+
+func (s *Server) handleStopRoom(w http.ResponseWriter, r *http.Request) {
+	if s.Rec == nil {
+		writeError(w, http.StatusServiceUnavailable, "录制模块未启用")
+		return
+	}
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "房间 ID 不正确")
+		return
+	}
+	if err := s.Rec.Stop(id); err != nil {
+		writeError(w, http.StatusConflict, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleDebugRecord(w http.ResponseWriter, r *http.Request) {
+	if !s.Cfg.Dev && os.Getenv("LRS_ALLOW_DEBUG") != "1" {
+		http.NotFound(w, r)
+		return
+	}
+	var req struct {
+		URL      string `json:"url"`
+		Anchor   string `json:"anchor"`
+		Segment  int    `json:"segment"`
+	}
+	if err := readJSON(r, &req); err != nil || req.URL == "" {
+		writeError(w, http.StatusBadRequest, "需要 url")
+		return
+	}
+	if s.Rec == nil {
+		writeError(w, http.StatusServiceUnavailable, "录制模块未启用")
+		return
+	}
+	anchor := req.Anchor
+	if anchor == "" {
+		anchor = "debug"
+	}
+	room := model.Room{Platform: "soop", RoomID: "debug", AnchorName: anchor, Mode: "local"}
+	sess, err := s.Rec.Start(room, req.URL, nil, "", req.Segment)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "session_id": sess.ID})
 }
 
 func (s *Server) handleCheckHysteria(w http.ResponseWriter, r *http.Request) {

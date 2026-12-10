@@ -22,7 +22,10 @@ import (
 
 	"liverecsync/internal/api"
 	"liverecsync/internal/deps"
+	"liverecsync/internal/media"
 	"liverecsync/internal/model"
+	"liverecsync/internal/recorder"
+	"liverecsync/internal/sched"
 	"liverecsync/internal/resolve"
 	"liverecsync/internal/secret"
 	"liverecsync/internal/store"
@@ -99,6 +102,14 @@ func main() {
 	storageDir, storageSource := pickStorage(settings, e)
 	log.Printf("storage: %s (%s)", storageDir, storageSource)
 
+	tools := media.Detect()
+	if tools.Available() {
+		log.Printf("ffmpeg: %s", tools.FFmpeg)
+	} else {
+		log.Printf("ffmpeg not found; recording disabled until a binary is available")
+	}
+	recMgr := recorder.New(st, tools, storageDir, log.Printf)
+
 	resolver := &resolve.Resolver{Ytdlp: findYtdlp(e), TempDir: e.pkgTmp}
 	depsMgr := deps.New(filepath.Join(dataDir, "bin"))
 	if st := depsMgr.State(); st.Installed {
@@ -146,8 +157,21 @@ func main() {
 		Box:      box,
 		Resolver: resolver,
 		Deps:     depsMgr,
+		Rec:      recMgr,
+		Tools:    tools,
 		Started:  started,
 	}
+
+	schedCtx, schedCancel := context.WithCancel(context.Background())
+	scheduler := sched.New(st, box, resolver, recMgr,
+		func() model.Settings { v, _ := st.Settings(); return v },
+		func() string {
+			if p := depsMgr.Path(); p != "" {
+				return p
+			}
+			return findYtdlp(e)
+		}, log.Printf)
+	go scheduler.Run(schedCtx)
 
 	mux := apiSrv.Routes()
 	mux.HandleFunc("/", staticHandler(e))
@@ -192,6 +216,8 @@ func main() {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	_ = srv.Shutdown(ctx)
+	schedCancel()
+	recMgr.StopAll()
 	if udpConn != nil {
 		_ = udpConn.Close()
 	}

@@ -8,6 +8,8 @@ export const state = reactive({
   storage: {},
   hasProxy: false,
   deps: null,
+  media: null,
+  sessions: [],
   rooms: [],
   ready: { settings: false, rooms: false },
   error: ''
@@ -51,6 +53,22 @@ export async function loadDeps() {
   }
 }
 
+export async function loadSessions() {
+  try {
+    state.sessions = await get('api/sessions?limit=60')
+  } catch (e) {
+    state.error = e.message
+  }
+}
+
+export async function loadMedia() {
+  try {
+    state.media = await get('api/media')
+  } catch (e) {
+    state.media = null
+  }
+}
+
 export async function loadAll() {
-  await Promise.all([loadStatus(), loadSettings(), loadRooms(), loadDeps()])
+  await Promise.all([loadStatus(), loadSettings(), loadRooms(), loadDeps(), loadSessions(), loadMedia()])
 }
