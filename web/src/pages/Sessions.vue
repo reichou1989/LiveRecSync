@@ -26,6 +26,10 @@ function fmtDuration(s) {
 function statusText(s) {
   return s.state === 'recording' ? '录制中' : '已结束'
 }
+function platformName(id) {
+  const p = state.platforms.find((x) => x.id === id)
+  return p ? p.name : id
+}
 function fileName(p) {
   return String(p || '').replace(/\\/g, '/').split('/').pop()
 }
@@ -49,7 +53,7 @@ onMounted(loadSessions)
       <div v-for="s in sessions" :key="s.id" class="card" style="margin-bottom: 10px">
         <div class="row">
           <strong>{{ s.anchor_name }}</strong>
-          <span class="tag">{{ s.platform }}</span>
+          <span class="tag">{{ platformName(s.platform) }}</span>
           <span class="tag" :class="s.state === 'recording' ? 'ok' : ''">{{ statusText(s) }}</span>
           <span class="grow"></span>
           <span class="hint">{{ fmtTime(s.started_at) }} → {{ s.ended_at ? fmtTime(s.ended_at) : '进行中' }}</span>

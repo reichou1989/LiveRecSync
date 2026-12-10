@@ -165,16 +165,16 @@ onUnmounted(() => clearInterval(timer))
             <td>{{ r.anchor_name }}</td>
             <td>{{ platformName(r.platform) }}</td>
             <td class="mono">{{ r.room_id }}</td>
-            <td>{{ r.mode === 'remote' ? '远程 VPS' : 'NAS 本地' }}</td>
+            <td>{{ r.mode === 'remote' ? '远程主机' : 'NAS 本地' }}</td>
             <td>{{ r.priority }}</td>
             <td>
               <span class="tag" :class="r.recording ? 'ok' : (r.live ? 'warn' : '')">
-                {{ r.starting ? '启动中' : (r.recording ? '录制中' : (r.enabled ? (r.live ? '开播' : '未开播') : '已停用')) }}
+                {{ r.starting ? '启动中' : (r.recording ? '录制中' : (r.remote ? '远程录制中' : (r.enabled ? (r.live ? '开播' : '未开播') : '已停用'))) }}
               </span>
               <span v-if="r.start_error" class="tag bad" :title="r.start_error">（{{ r.start_error }}）</span>
             </td>
             <td>
-              <button v-if="r.recording" class="btn small" @click="stop(r)">停止录制</button>
+              <button v-if="r.recording || r.remote" class="btn small" @click="stop(r)">停止录制</button>
               <button v-else class="btn small" :disabled="r.starting" @click="start(r)">{{ r.starting ? '启动中…' : '开始录制' }}</button>
               <button class="btn small" @click="check(r)">检查</button>
               <button class="btn small" @click="openEdit(r)">编辑</button>
@@ -227,7 +227,7 @@ onUnmounted(() => clearInterval(timer))
           <label>录制位置</label>
           <select v-model="form.mode">
             <option value="local">NAS 本地</option>
-            <option value="remote">远程 VPS</option>
+            <option value="remote">远程主机</option>
           </select>
         </div>
         <div class="field">

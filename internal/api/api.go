@@ -105,6 +105,8 @@ func (s *Server) Routes() *http.ServeMux {
 	mux.HandleFunc("POST /api/proxy/test", s.handleProxyTest)
 	mux.HandleFunc("POST /api/debug/assign", s.handleDebugAssign)
 	mux.HandleFunc("POST /api/debug/stop", s.handleDebugStop)
+	mux.HandleFunc("GET /api/remote", s.handleRemoteList)
+	mux.HandleFunc("POST /api/remote/stop", s.handleRemoteStop)
 	mux.HandleFunc("GET /api/vps", s.handleVPSList)
 	mux.HandleFunc("POST /api/vps", s.handleVPSCreate)
 	mux.HandleFunc("DELETE /api/vps/{id}", s.handleVPSDelete)
@@ -148,6 +150,9 @@ type roomOut struct {
 	LiveAt    int64  `json:"live_at"`
 	Starting  bool   `json:"starting"`
 	StartErr  string `json:"start_error,omitempty"`
+	Remote    bool   `json:"remote"`
+	RemoteVPS int64  `json:"remote_vps_id,omitempty"`
+	TaskID    int64  `json:"task_id,omitempty"`
 }
 
 func (s *Server) handleRooms(w http.ResponseWriter, r *http.Request) {
@@ -168,6 +173,11 @@ func (s *Server) handleRooms(w http.ResponseWriter, r *http.Request) {
 			o.Live = st.Live
 			if st.Known {
 				o.LiveAt = st.At.Unix()
+			}
+			if a, ok := s.Sched.RemoteOf(v.ID); ok {
+				o.Remote = true
+				o.RemoteVPS = a.VPSID
+				o.TaskID = a.TaskID
 			}
 		}
 		s.startMu.Lock()
@@ -813,13 +823,24 @@ func (s *Server) handleStartRoom(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleStopRoom(w http.ResponseWriter, r *http.Request) {
-	if s.Rec == nil {
-		writeError(w, http.StatusServiceUnavailable, "录制模块未启用")
-		return
-	}
 	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "房间 ID 不正确")
+		return
+	}
+	if s.Sched != nil {
+		if a, ok := s.Sched.RemoteOf(id); ok {
+			go func(taskID int64) {
+				if err := s.Sched.StopRemoteByTask(taskID); err != nil {
+					s.Store.LogEvent("warn", "vps", "停止远程任务失败："+err.Error(), id)
+				}
+			}(a.TaskID)
+			writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+			return
+		}
+	}
+	if s.Rec == nil {
+		writeError(w, http.StatusServiceUnavailable, "录制模块未启用")
 		return
 	}
 	go func() {
@@ -1262,6 +1283,33 @@ func (s *Server) handleDebugStop(w http.ResponseWriter, r *http.Request) {
 	}
 	if s.Link != nil {
 		s.Link.CloseSession(req.SessionID, "调试停止")
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleRemoteList(w http.ResponseWriter, r *http.Request) {
+	if s.Sched == nil {
+		writeJSON(w, http.StatusOK, []any{})
+		return
+	}
+	writeJSON(w, http.StatusOK, s.Sched.Assignments())
+}
+
+func (s *Server) handleRemoteStop(w http.ResponseWriter, r *http.Request) {
+	if s.Sched == nil {
+		writeError(w, http.StatusServiceUnavailable, "调度器未启用")
+		return
+	}
+	var req struct {
+		TaskID int64 `json:"task_id"`
+	}
+	if err := readJSON(r, &req); err != nil || req.TaskID == 0 {
+		writeError(w, http.StatusBadRequest, "需要 task_id")
+		return
+	}
+	if err := s.Sched.StopRemoteByTask(req.TaskID); err != nil {
+		writeError(w, http.StatusConflict, err.Error())
+		return
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }

@@ -219,6 +219,12 @@ func main() {
 	go scheduler.Run(schedCtx)
 	apiSrv.Sched = scheduler
 	link.OnTaskFailed = scheduler.OnTaskFailed
+	if tun != nil {
+		scheduler.TunnelStats = func(id int64) (int64, int64, bool) {
+			st, ok := tun.Stats(id)
+			return st.DiskFree, st.DiskTotal, ok
+		}
+	}
 
 	mux := apiSrv.Routes()
 	mux.HandleFunc("/", staticHandler(e))

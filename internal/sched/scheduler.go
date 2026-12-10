@@ -3,6 +3,7 @@ package sched
 
 import (
 	"context"
+	"fmt"
 	"math/rand"
 	"sync"
 	"time"
@@ -17,14 +18,15 @@ import (
 )
 
 type Scheduler struct {
-	Store     *store.Store
-	Cred      *cred.Provider
-	Resolver  *resolve.Resolver
-	Rec       *recorder.Manager
-	Link      *vpslink.Link
-	Settings  func() model.Settings
-	YtdlpPath func() string
-	Logf      func(string, ...any)
+	Store       *store.Store
+	Cred        *cred.Provider
+	Resolver    *resolve.Resolver
+	Rec         *recorder.Manager
+	Link        *vpslink.Link
+	TunnelStats func(vpsID int64) (diskFree, diskTotal int64, ok bool)
+	Settings    func() model.Settings
+	YtdlpPath   func() string
+	Logf        func(string, ...any)
 
 	mu           sync.Mutex
 	next         map[int64]time.Time
@@ -35,8 +37,21 @@ type Scheduler struct {
 }
 
 type assignment struct {
-	vpsID   int64
-	taskID  int64
+	vpsID    int64
+	taskID   int64
+	roomID   int64
+	anchor   string
+	platform string
+	started  time.Time
+}
+
+type AssignmentInfo struct {
+	RoomID    int64  `json:"room_id"`
+	VPSID     int64  `json:"vps_id"`
+	TaskID    int64  `json:"task_id"`
+	Anchor    string `json:"anchor"`
+	Platform  string `json:"platform"`
+	StartedAt int64  `json:"started_at"`
 }
 
 type liveEntry struct {
@@ -123,10 +138,11 @@ func (s *Scheduler) check(r model.Room, settings model.Settings) {
 	s.mu.Lock()
 	s.live[r.ID] = liveEntry{live: res.Live, at: time.Now()}
 	s.mu.Unlock()
-	if r.AnchorName != "" && res.Anchor != "" && res.Anchor != r.AnchorName {
+	if res.Anchor != "" && res.Anchor != r.AnchorName {
 		rr := r
 		rr.AnchorName = res.Anchor
 		_ = s.Store.UpdateRoom(rr)
+		r.AnchorName = res.Anchor
 	}
 
 	if r.Mode == "remote" {
@@ -244,9 +260,16 @@ func (s *Scheduler) checkRemote(r model.Room, res *resolve.Result, settings mode
 	if !res.Live || res.Error != "" {
 		return
 	}
-	vps := s.Link.Online()
-	if len(vps) == 0 {
-		return
+	vpsID, ok := s.pickVPS()
+	if !ok {
+		// 没有空闲的远程主机：尝试用更高优先级替换一个低优先级的远程任务
+		if !s.tryReplace(r, res) {
+			return
+		}
+		vpsID, ok = s.pickVPS()
+		if !ok {
+			return
+		}
 	}
 	ua := ""
 	if v, ok := res.Headers["User-Agent"]; ok {
@@ -264,14 +287,14 @@ func (s *Scheduler) checkRemote(r model.Room, res *resolve.Result, settings mode
 	s.Link.RegisterTask(task)
 	send := task
 	send.URL = res.StreamURL
-	if err := s.Link.Send(vps[0], protocol.TypeTaskAssign, send); err != nil {
+	if err := s.Link.Send(vpsID, protocol.TypeTaskAssign, send); err != nil {
 		s.Link.UnregisterTask(task.TaskID)
 		_ = s.Store.CloseSession(sessionID, 0, "派发失败："+err.Error())
 		s.Logf("assign room %d: %v", r.ID, err)
 		return
 	}
 	s.mu.Lock()
-	s.remote[r.ID] = assignment{vpsID: vps[0], taskID: sessionID}
+	s.remote[r.ID] = assignment{vpsID: vpsID, taskID: sessionID, roomID: r.ID, anchor: r.AnchorName, platform: r.Platform, started: time.Now()}
 	s.mu.Unlock()
 	s.Store.LogEvent("info", "vps", "已派发到 VPS", r.ID)
 }
@@ -302,4 +325,138 @@ func (s *Scheduler) OnTaskFailed(taskID int64) {
 	if roomID != 0 {
 		s.stopRemote(roomID, a, "VPS 任务失败")
 	}
+}
+
+// Assignments returns the current remote recording tasks.
+func (s *Scheduler) Assignments() []AssignmentInfo {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]AssignmentInfo, 0, len(s.remote))
+	for _, a := range s.remote {
+		out = append(out, AssignmentInfo{
+			RoomID: a.roomID, VPSID: a.vpsID, TaskID: a.taskID,
+			Anchor: a.anchor, Platform: a.platform, StartedAt: a.started.Unix(),
+		})
+	}
+	return out
+}
+
+// RemoteOf reports whether a room is being recorded by a remote host.
+func (s *Scheduler) RemoteOf(roomID int64) (AssignmentInfo, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	a, ok := s.remote[roomID]
+	if !ok {
+		return AssignmentInfo{}, false
+	}
+	return AssignmentInfo{RoomID: a.roomID, VPSID: a.vpsID, TaskID: a.taskID, Anchor: a.anchor, Platform: a.platform, StartedAt: a.started.Unix()}, true
+}
+
+// StopRemoteByTask stops one remote task by its session/task id.
+func (s *Scheduler) StopRemoteByTask(taskID int64) error {
+	s.mu.Lock()
+	var roomID int64
+	var a assignment
+	for rid, as := range s.remote {
+		if as.taskID == taskID {
+			roomID, a = rid, as
+			break
+		}
+	}
+	s.mu.Unlock()
+	if roomID == 0 {
+		return fmt.Errorf("任务不存在")
+	}
+	s.stopRemote(roomID, a, "用户手动停止")
+	return nil
+}
+
+const (
+	defaultRouteCap = 8
+	defaultDiskMin  = int64(2) << 30
+)
+
+// pickVPS chooses the online host with the fewest tasks, respecting route and
+// disk limits.
+func (s *Scheduler) pickVPS() (int64, bool) {
+	online := s.Link.Online()
+	if len(online) == 0 {
+		return 0, false
+	}
+	counts := map[int64]int{}
+	s.mu.Lock()
+	for _, a := range s.remote {
+		counts[a.vpsID]++
+	}
+	s.mu.Unlock()
+
+	best := int64(0)
+	bestCount := 1 << 30
+	for _, id := range online {
+		if counts[id] >= defaultRouteCap {
+			continue
+		}
+		if s.TunnelStats != nil {
+			if free, total, ok := s.TunnelStats(id); ok && total > 0 && free < defaultDiskMin {
+				continue
+			}
+		}
+		if counts[id] < bestCount {
+			best, bestCount = id, counts[id]
+		}
+	}
+	return best, best != 0
+}
+
+// tryReplace moves a lower-priority remote room to local recording to free a
+// slot for the new room. It returns true when a slot was freed.
+func (s *Scheduler) tryReplace(r model.Room, res *resolve.Result) bool {
+	type cand struct {
+		roomID int64
+		prio   int
+		a      assignment
+	}
+	var victims []cand
+	s.mu.Lock()
+	for rid, a := range s.remote {
+		victims = append(victims, cand{roomID: rid, a: a})
+	}
+	s.mu.Unlock()
+	if len(victims) == 0 {
+		return false
+	}
+	var victim *cand
+	for i := range victims {
+		room, err := s.Store.Room(victims[i].roomID)
+		if err != nil {
+			continue
+		}
+		victims[i].prio = room.Priority
+		if victim == nil || room.Priority > victim.prio {
+			victim = &victims[i]
+		}
+	}
+	if victim == nil || victim.prio <= r.Priority {
+		return false
+	}
+	room, err := s.Store.Room(victim.roomID)
+	if err != nil {
+		return false
+	}
+	// 先让 NAS 开始录制被替换的房间，再停掉远程任务
+	vres := s.resolveFor(room.Platform, room.URL)
+	if vres.Error != "" || !vres.Live {
+		return false
+	}
+	ua := ""
+	if v, ok := vres.Headers["User-Agent"]; ok {
+		ua = v
+	}
+	settings := s.Settings()
+	if _, err := s.Rec.Start(*room, vres.StreamURL, vres.Headers, ua, settings.SegmentMinutes); err != nil {
+		return false
+	}
+	s.stopRemote(room.ID, victim.a, "被更高优先级任务替换，改由 NAS 录制")
+	s.Store.LogEvent("info", "vps", "房间被替换，NAS 接管录制", room.ID)
+	return true
 }

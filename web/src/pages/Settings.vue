@@ -392,7 +392,7 @@ onMounted(() => {
               <div class="field">
                 <label>回传限速（Mbps，0 = 不限）</label>
                 <input type="number" v-model.number="form.bandwidth_mbps" min="0" max="200" />
-                <div class="hint">Brutal 拥塞控制按这个速率从 VPS 发送</div>
+                <div class="hint">Brutal 拥塞控制按这个速率从远程主机发送</div>
               </div>
               <div class="field">
                 <label>回传端口（UDP）</label>
@@ -428,7 +428,7 @@ onMounted(() => {
               </div>
             </template>
 
-            <div class="hint" style="margin-top: 6px">VPS 接入时使用（M2）</div>
+            <div class="hint" style="margin-top: 6px">远程主机接入时使用</div>
           </template>
         </div>
 
@@ -454,7 +454,7 @@ onMounted(() => {
             </table>
           </div>
           <div class="hint" style="margin-top: 8px">
-            Cookie 与账号密码加密保存在 NAS 上，不会发送给 VPS。SOOP 可以只填账号密码，程序自动登录取 Cookie。
+            Cookie 与账号密码加密保存在 NAS 上，不会发送给远程主机。SOOP 可以只填账号密码，程序自动登录取 Cookie。
           </div>
         </div>
 

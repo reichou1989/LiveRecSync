@@ -10,6 +10,7 @@ export const state = reactive({
   deps: null,
   media: null,
   vps: [],
+  remoteTasks: [],
   sessions: [],
   rooms: [],
   ready: { settings: false, rooms: false },
@@ -70,6 +71,14 @@ export async function loadVPS() {
   }
 }
 
+export async function loadRemoteTasks() {
+  try {
+    state.remoteTasks = await get('api/remote')
+  } catch (e) {
+    state.remoteTasks = []
+  }
+}
+
 export async function loadMedia() {
   try {
     state.media = await get('api/media')
@@ -79,5 +88,5 @@ export async function loadMedia() {
 }
 
 export async function loadAll() {
-  await Promise.all([loadStatus(), loadSettings(), loadRooms(), loadDeps(), loadSessions(), loadMedia(), loadVPS()])
+  await Promise.all([loadStatus(), loadSettings(), loadRooms(), loadDeps(), loadSessions(), loadMedia(), loadVPS(), loadRemoteTasks()])
 }

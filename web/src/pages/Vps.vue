@@ -1,10 +1,36 @@
 <script setup>
 import { computed, onMounted, ref, inject } from 'vue'
-import { state, loadVPS } from '../store'
+import { state, loadVPS, loadRemoteTasks } from '../store'
 import { post, del } from '../api'
 
 const notify = inject('notify')
 const vps = computed(() => state.vps)
+const tasks = computed(() => state.remoteTasks)
+
+function vpsName(id) {
+  const v = state.vps.find((x) => x.id === id)
+  return v ? v.name : String(id)
+}
+function platformName(id) {
+  const p = state.platforms.find((x) => x.id === id)
+  return p ? p.name : id
+}
+function dur(ts) {
+  const sec = Math.max(0, Math.floor(Date.now() / 1000 - ts))
+  const h = Math.floor(sec / 3600)
+  const m = Math.floor((sec % 3600) / 60)
+  return (h ? h + ' 小时 ' : '') + m + ' 分'
+}
+async function stopTask(t) {
+  try {
+    await post('api/remote/stop', { task_id: t.task_id })
+    notify('已停止该任务')
+    await loadRemoteTasks()
+    await loadVPS()
+  } catch (e) {
+    notify(e.message)
+  }
+}
 const dialog = ref(false)
 const form = ref({ name: '' })
 const result = ref(null)
@@ -59,7 +85,7 @@ async function copy(text) {
 }
 
 async function remove(v) {
-  if (!confirm(`删除 VPS「${v.name}」？删除后它的接入凭证立即失效。`)) return
+  if (!confirm(`删除远程主机「${v.name}」？删除后它的接入凭证立即失效。`)) return
   try {
     await del('api/vps/' + v.id)
     await loadVPS()
@@ -75,16 +101,23 @@ function openAdd() {
   dialog.value = true
 }
 
-onMounted(loadVPS)
+onMounted(() => {
+  loadVPS()
+  loadRemoteTasks()
+  setInterval(() => {
+    loadRemoteTasks()
+    loadVPS()
+  }, 5000)
+})
 </script>
 
 <template>
   <div class="card">
     <div class="row" style="margin-bottom: 12px">
-      <h2 style="margin: 0">VPS</h2>
+      <h2 style="margin: 0">远程主机</h2>
       <span class="grow"></span>
       <button class="btn" @click="loadVPS">刷新</button>
-      <button class="btn primary" @click="openAdd">添加 VPS</button>
+      <button class="btn primary" @click="openAdd">添加远程主机</button>
     </div>
 
     <div class="table-wrap" v-if="vps.length">
@@ -121,17 +154,38 @@ onMounted(loadVPS)
       </table>
     </div>
     <div v-else class="empty">
-      还没有接入 VPS。点"添加 VPS"生成安装命令，在 VPS 上执行即可接入。
+      还没有接入 VPS。点"添加远程主机"生成安装命令，在 VPS 上执行即可接入。
     </div>
 
     <div class="hint" style="margin-top: 8px">
-      安装命令 30 分钟内有效、只能使用一次。VPS 程序会自动下载、注册为系统服务并连回 NAS。
+      安装命令 30 分钟内有效、只能使用一次。远程主机程序会自动下载、注册为系统服务并连回 NAS。
     </div>
+  </div>
+
+  <div class="card">
+    <h2>录制任务</h2>
+    <div class="table-wrap" v-if="tasks.length">
+      <table class="grid">
+        <thead>
+          <tr><th>远程主机</th><th>主播</th><th>平台</th><th>已录时长</th><th style="width: 90px">操作</th></tr>
+        </thead>
+        <tbody>
+          <tr v-for="t in tasks" :key="t.task_id">
+            <td>{{ vpsName(t.vps_id) }}</td>
+            <td>{{ t.anchor }}</td>
+            <td>{{ platformName(t.platform) }}</td>
+            <td>{{ dur(t.started_at) }}</td>
+            <td><button class="btn small" @click="stopTask(t)">停止</button></td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+    <div v-else class="empty">当前没有远程录制任务。</div>
   </div>
 
   <div class="dialog-backdrop" v-if="dialog" @click.self="dialog = false">
     <div class="dialog" style="max-width: 720px">
-      <h3>添加 VPS</h3>
+      <h3>添加远程主机</h3>
 
       <template v-if="!result">
         <div class="field">
@@ -146,7 +200,7 @@ onMounted(loadVPS)
       </template>
 
       <template v-else>
-        <p class="hint" style="margin-top: 0">在 VPS 上用 root 执行下面这条命令（30 分钟内有效，仅可使用一次）：</p>
+        <p class="hint" style="margin-top: 0">在远程主机上用 root 执行下面这条命令（30 分钟内有效，仅可使用一次）：</p>
         <textarea readonly :value="result.command" style="min-height: 120px"></textarea>
         <div class="row" style="margin-top: 8px">
           <button class="btn small" @click="copy(result.command)">复制命令</button>

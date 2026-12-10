@@ -50,7 +50,7 @@ function fmtUptime(s) {
     <div class="stat">
       <div class="label">录制中</div>
       <div class="value">{{ rooms.filter((r) => r.recording).length }}</div>
-      <div class="sub">远程录制在 M2 接入</div>
+      <div class="sub">远程主机录制</div>
     </div>
   </div>
 
@@ -69,7 +69,7 @@ function fmtUptime(s) {
           <tr v-for="r in rooms" :key="r.id">
             <td>{{ r.anchor_name }}</td>
             <td>{{ platformName(r.platform) }}</td>
-            <td>{{ r.mode === 'remote' ? '远程 VPS' : 'NAS 本地' }}</td>
+            <td>{{ r.mode === 'remote' ? '远程主机' : 'NAS 本地' }}</td>
             <td>{{ r.priority }}</td>
             <td><span class="tag" :class="r.enabled ? 'ok' : ''">{{ r.enabled ? '已启用' : '已停用' }}</span></td>
           </tr>

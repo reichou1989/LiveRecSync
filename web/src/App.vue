@@ -41,7 +41,7 @@ onMounted(async () => {
       <nav class="tabs">
         <div class="tab" :class="{ active: tab === 'overview' }" @click="tab = 'overview'">概览</div>
         <div class="tab" :class="{ active: tab === 'rooms' }" @click="tab = 'rooms'">直播间</div>
-        <div class="tab" :class="{ active: tab === 'vps' }" @click="tab = 'vps'">VPS</div>
+        <div class="tab" :class="{ active: tab === 'vps' }" @click="tab = 'vps'">远程主机</div>
         <div class="tab" :class="{ active: tab === 'sessions' }" @click="state.sessions && (tab = 'sessions')">录像</div>
         <div class="tab" :class="{ active: tab === 'settings' }" @click="tab = 'settings'">设置</div>
       </nav>
