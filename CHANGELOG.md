@@ -2,6 +2,11 @@
 
 每次发版都会在 `归档/<版本>/` 保存安装包和构建信息（版本、架构、时间、大小、SHA-256）。
 
+## 0.0.10（2026-12-11）
+- 目录授权：共享授权失败时自动改用"当前用户目录授权"（新增 `trim.file.userAccess`）
+- 目录选择器限制为 myFiles 单选（宿主扩展模式的要求）
+- manifest 显式声明 `disable_authorization_path=false`
+
 ## 0.0.9（2026-12-11）
 - 开发者网址改为 GitHub 仓库地址（https://github.com/reichou1989/LiveRecSync）
 - 开发文档中的 VPS 安装命令地址同步更新

@@ -68,21 +68,25 @@ async function pickStorage() {
     notify('目录选择需要在飞牛应用窗口中使用')
     return
   }
+  const params = { title: '选择录像存储目录', okText: '授权并使用', sidebarGroup: ['myFiles'] }
+  let res
   try {
-    const res = await sdk.pickSharedFile({
-      title: '选择录像存储目录',
-      okText: '授权并使用',
-      sidebarGroup: ['myFiles', 'otherShare']
-    })
-    if (res && res.code === 0 && res.data && res.data.length) {
-      form.value.storage_dir = res.data[0]
-      await save()
-      notify('已授权并保存：' + res.data[0])
-    } else if (res && res.code !== 0) {
-      notify((res.msg || '未完成授权') + '（错误码 ' + res.code + '）')
-    }
+    res = await sdk.pickSharedFile(params)
   } catch (e) {
-    notify('打开目录选择器失败：' + (e && e.message ? e.message : e))
+    // 应用共享授权可能被宿主限制，改用当前用户的目录授权再试一次
+    try {
+      res = await sdk.pickUserFile({ ...params, directory: true })
+    } catch (e2) {
+      notify('目录授权失败：' + (e2 && e2.message ? e2.message : e2))
+      return
+    }
+  }
+  if (res && res.code === 0 && res.data && res.data.length) {
+    form.value.storage_dir = res.data[0]
+    await save()
+    notify('已授权并保存：' + res.data[0])
+  } else if (res && res.code !== 0) {
+    notify((res.msg || '未完成授权') + '（错误码 ' + res.code + '）')
   }
 }
 
