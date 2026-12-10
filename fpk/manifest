@@ -1,5 +1,5 @@
 appname=liverecsync
-version=0.0.11
+version=0.0.12
 display_name=直播录传
 desc=直播录制工具：在 NAS 本地录制直播，也可把任务派发给远程 VPS，VPS 录制的切片自动回传并在 NAS 合成大文件。
 source=thirdparty

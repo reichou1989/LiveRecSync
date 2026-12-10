@@ -2,6 +2,10 @@
 
 每次发版都会在 `归档/<版本>/` 保存安装包和构建信息（版本、架构、时间、大小、SHA-256）。
 
+## 0.0.12（2026-12-11）
+- 权限声明补齐为与参考应用一致的 userAccess + userAcl + path
+- 存储卡片新增"诊断授权"：显示应用元数据、已授权路径，以及后端两个授权查询接口的返回
+
 ## 0.0.11（2026-12-11）
 - 目录授权改为参考"文件搬运工"的做法：内置同款 SDK（vendor/trim-web-app.esm.js），调用 `pickUserFile({directory:true})`，不再使用 sharedAccess
 - `config/resource` 只声明 `trim.file.userAccess`

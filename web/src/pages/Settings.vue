@@ -1,7 +1,7 @@
 <script setup>
 import { ref, computed, watch, onMounted, inject } from 'vue'
 import { TrimApp } from '../vendor/trim-web-app.esm.js'
-import { put, post } from '../api'
+import { put, post, get } from '../api'
 import { state, loadSettings, loadDeps } from '../store'
 
 const notify = inject('notify')
@@ -96,6 +96,22 @@ function sourceLabel(s) {
 }
 
 const platDialog = ref(false)
+const diagDialog = ref(false)
+const diagText = ref('')
+const diagBusy = ref(false)
+
+async function diagnoseAuth() {
+  diagBusy.value = true
+  try {
+    const d = await get('api/diagnose/auth')
+    diagText.value = JSON.stringify(d, null, 2)
+    diagDialog.value = true
+  } catch (e) {
+    notify(e.message)
+  } finally {
+    diagBusy.value = false
+  }
+}
 const platEdit = ref(null)
 const platForm = ref({ use_proxy: false, cookie: '', username: '', password: '' })
 
@@ -209,6 +225,7 @@ onMounted(() => {
           <div class="row" style="margin-top: 14px">
             <button class="btn primary" @click="pickStorage">选择目录并授权</button>
             <button class="btn" v-if="form.storage_dir" @click="resetStorage">恢复默认目录</button>
+            <button class="btn small" :disabled="diagBusy" @click="diagnoseAuth">诊断授权</button>
           </div>
           <div v-if="state.storage.authorized && state.storage.authorized.length" class="field" style="margin-top: 16px">
             <label>已授权目录（飞牛应用设置里授权的）</label>
@@ -383,6 +400,16 @@ onMounted(() => {
           <button class="btn primary" :disabled="saving" @click="save">保存设置</button>
         </div>
       </template>
+    </div>
+  </div>
+
+  <div class="dialog-backdrop" v-if="diagDialog" @click.self="diagDialog = false">
+    <div class="dialog" style="max-width: 720px">
+      <h3>授权诊断</h3>
+      <pre class="mono" style="max-height: 60vh; overflow: auto; background: var(--bg); padding: 12px; border-radius: 10px">{{ diagText }}</pre>
+      <div class="actions">
+        <button class="btn" @click="diagDialog = false">关闭</button>
+      </div>
     </div>
   </div>
 

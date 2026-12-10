@@ -1,9 +1,12 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -37,6 +40,9 @@ type Config struct {
 	Dev           bool
 	FallbackYtdlp string
 	Authorized    []string
+	SharePaths    []string
+	APIToken      string
+	MetaPath      string
 }
 
 type Server struct {
@@ -67,6 +73,7 @@ func (s *Server) Routes() *http.ServeMux {
 	mux.HandleFunc("POST /api/deps/ytdlp/install", s.handleInstallYtdlp)
 	mux.HandleFunc("POST /api/deps/ytdlp/check", s.handleCheckYtdlp)
 	mux.HandleFunc("POST /api/deps/hysteria/check", s.handleCheckHysteria)
+	mux.HandleFunc("GET /api/diagnose/auth", s.handleDiagnoseAuth)
 	return mux
 }
 
@@ -488,6 +495,78 @@ func (s *Server) handleDeps(w http.ResponseWriter, r *http.Request) {
 		"hysteria":        version.HysteriaCore,
 		"hysteria_latest": latest,
 	})
+}
+
+// ---------- diagnostics ----------
+
+func (s *Server) handleDiagnoseAuth(w http.ResponseWriter, r *http.Request) {
+	out := map[string]any{
+		"api_token_present": s.Cfg.APIToken != "",
+		"accessible_paths":  s.Cfg.Authorized,
+		"share_paths":       s.Cfg.SharePaths,
+	}
+	meta := map[string]any{"path": s.Cfg.MetaPath}
+	if s.Cfg.MetaPath != "" {
+		if fi, err := os.Stat(s.Cfg.MetaPath); err != nil {
+			meta["error"] = err.Error()
+		} else if fi.IsDir() {
+			ents, _ := os.ReadDir(s.Cfg.MetaPath)
+			var names []string
+			for _, e := range ents {
+				names = append(names, e.Name())
+			}
+			meta["files"] = names
+		} else if fi.Size() < 64<<10 {
+			b, _ := os.ReadFile(s.Cfg.MetaPath)
+			meta["content"] = string(b)
+		}
+	}
+	out["meta"] = meta
+	for _, req := range []string{"trim.file.getUserAccessibleFolders", "trim.file.getSharedAccessibleFolders"} {
+		res, err := s.callOpenAPI(req)
+		if err != nil {
+			out[req] = map[string]any{"error": err.Error()}
+		} else {
+			out[req] = res
+		}
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (s *Server) callOpenAPI(reqName string) (map[string]any, error) {
+	if s.Cfg.APIToken == "" {
+		return nil, fmt.Errorf("没有 TRIM_API_TOKEN")
+	}
+	payload, _ := json.Marshal(map[string]any{
+		"reqId":   fmt.Sprintf("%d", time.Now().UnixNano()),
+		"req":     reqName,
+		"appName": "liverecsync",
+		"data":    map[string]any{},
+	})
+	tr := &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "unix", "/var/run/trim_open_gateway_apiscope.socket")
+	}}
+	client := &http.Client{Transport: tr, Timeout: 10 * time.Second}
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, "http://localhost/api/v1/trimapp", bytes.NewReader(payload))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+s.Cfg.APIToken)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	b, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	out := map[string]any{"http": resp.StatusCode}
+	var parsed any
+	if json.Unmarshal(b, &parsed) == nil {
+		out["body"] = parsed
+	} else {
+		out["body"] = string(b)
+	}
+	return out, nil
 }
 
 func (s *Server) handleCheckHysteria(w http.ResponseWriter, r *http.Request) {
