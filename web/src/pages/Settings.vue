@@ -318,23 +318,8 @@ onMounted(() => {
           <div class="row" style="margin-top: 14px">
             <button class="btn primary" @click="pickStorage">选择目录并授权</button>
             <button class="btn" v-if="form.storage_dir" @click="resetStorage">恢复默认目录</button>
-            <button class="btn small" :disabled="diagBusy" @click="diagnoseAuth">诊断授权</button>
           </div>
-          <div v-if="state.storage.authorized && state.storage.authorized.length" class="field" style="margin-top: 16px">
-            <label>已授权目录（飞牛应用设置里授权的）</label>
-            <div class="row">
-              <button
-                v-for="p in state.storage.authorized"
-                :key="p"
-                class="btn small"
-                :class="{ primary: form.storage_dir === p }"
-                @click="form.storage_dir = p"
-              >
-                {{ p }}
-              </button>
-            </div>
-            <div class="hint">选中后点“保存设置”生效；默认使用应用共享目录。</div>
-          </div>
+
           <div class="hint" style="margin-top: 8px">
             选择后飞牛会把该目录授权给应用；应用会在其中创建 <span class="mono">LiveVod</span>（成品）和
             <span class="mono">LiveTemp</span>（临时文件）。

@@ -55,18 +55,18 @@ header.top {
   border-bottom: 1px solid var(--line);
 }
 .top-inner {
-  max-width: 1180px; margin: 0 auto; padding: 14px 20px;
-  display: flex; align-items: center; gap: 14px; flex-wrap: wrap;
+  max-width: 1240px; margin: 0 auto; padding: 20px 24px;
+  display: flex; align-items: center; gap: 18px; flex-wrap: wrap;
 }
 .brand { display: flex; align-items: center; gap: 10px; }
 .logo-img {
-  width: 32px; height: 32px; border-radius: 9px; display: block;
+  width: 44px; height: 44px; border-radius: 12px; display: block;
 }
-h1 { font-size: 22px; margin: 0; letter-spacing: .2px; white-space: nowrap; }
-.tabs { display: flex; gap: 4px; margin-left: 14px; }
+h1 { font-size: 32px; margin: 0; letter-spacing: .2px; white-space: nowrap; }
+.tabs { display: flex; gap: 6px; margin-left: 20px; }
 .tab {
-  padding: 8px 18px; cursor: pointer; color: var(--muted); border-radius: 9px;
-  user-select: none; white-space: nowrap; font-size: 15px;
+  padding: 10px 22px; cursor: pointer; color: var(--muted); border-radius: 10px;
+  user-select: none; white-space: nowrap; font-size: 19px;
 }
 .tab:hover { color: var(--text); background: var(--hover); }
 .tab.active { color: var(--accent); background: var(--accent-weak); font-weight: 600; }
@@ -88,7 +88,7 @@ h3 { font-size: 16px; margin: 0 0 14px; }
 .warn { color: var(--warn); }
 .mono { font-family: ui-monospace, Consolas, monospace; font-size: 12px; word-break: break-all; }
 .pill {
-  font-size: 12px; padding: 1px 10px; border: 1px solid var(--line);
+  font-size: 14px; padding: 2px 12px; border: 1px solid var(--line);
   border-radius: 999px; color: var(--muted); white-space: nowrap;
 }
 .pill.ok { color: var(--ok); border-color: color-mix(in srgb, var(--ok) 35%, transparent); background: var(--ok-weak); }
@@ -198,11 +198,11 @@ textarea { min-height: 88px; resize: vertical; font-family: ui-monospace, Consol
 @keyframes shimmer { 0% { background-position: 200% 0; } 100% { background-position: -200% 0; } }
 
 /* ---------- settings layout ---------- */
-.settings { display: grid; grid-template-columns: 190px minmax(0, 1fr); gap: 18px; align-items: start; }
+.settings { display: grid; grid-template-columns: 210px minmax(0, 1fr); gap: 20px; align-items: start; }
 .settings-nav { position: sticky; top: 86px; display: flex; flex-direction: column; gap: 2px; }
 .settings-nav .item {
-  padding: 11px 12px; border-radius: 9px; cursor: pointer; color: var(--muted);
-  user-select: none; white-space: nowrap; font-size: 15px; text-align: center;
+  padding: 14px 12px; border-radius: 10px; cursor: pointer; color: var(--muted);
+  user-select: none; white-space: nowrap; font-size: 17px; text-align: center;
 }
 .settings-nav .item:hover { background: var(--hover); color: var(--text); }
 .settings-nav .item.active { background: var(--accent-weak); color: var(--accent); font-weight: 600; }
