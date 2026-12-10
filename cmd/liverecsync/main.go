@@ -125,6 +125,8 @@ func main() {
 			Arch:          e.arch,
 			OS:            e.osVer,
 			AppUser:       e.appUser,
+			ProcessUser:   currentUserName(),
+			ProcessUID:    os.Getuid(),
 			RunUser:       e.runUser,
 			Paths:         map[string]string{"TRIM_APPDEST": e.appDest, "TRIM_PKGETC": e.pkgEtc, "TRIM_PKGVAR": e.pkgVar, "TRIM_PKGTMP": e.pkgTmp, "TRIM_PKGHOME": e.pkgHome},
 			SocketPath:    sockPath,
@@ -330,6 +332,13 @@ func staticHandler(e env) http.HandlerFunc {
 		}
 		_, _ = w.Write(data)
 	}
+}
+
+func currentUserName() string {
+	if u, err := user.Current(); err == nil {
+		return u.Username
+	}
+	return ""
 }
 
 func envOr(k, def string) string {

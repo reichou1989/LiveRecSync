@@ -2,6 +2,11 @@
 
 每次发版都会在 `归档/<版本>/` 保存安装包和构建信息（版本、架构、时间、大小、SHA-256）。
 
+## 0.0.16（2026-12-11，未签名）
+- 按官方文档"应用权限/生命周期"要求：`cmd/main` 在特权身份下启动服务时用 `runuser` 降到包用户
+- `install_callback`/`upgrade_callback` 不再启动服务，只做文件准备，由系统以包用户启动
+- 状态页与诊断新增"进程用户/UID"，用于确认服务实际运行身份
+
 ## 0.0.15（2026-12-11，未签名）
 - 移除不需要的 nodejs_v22 依赖（0.0.14 的诊断性尝试，项目本身不依赖 Node）
 - 保留与 liverecorder 一致的目录授权方式：sharedAccess + pickSharedFile（sidebarGroup + creatable），失败回退 pickUserFile

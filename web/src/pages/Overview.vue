@@ -83,6 +83,13 @@ function fmtUptime(s) {
     <h2>环境</h2>
     <table class="kv">
       <tr><td class="k">运行用户</td><td>{{ status?.app_user || '—' }}</td></tr>
+      <tr>
+        <td class="k">进程用户</td>
+        <td>
+          {{ status?.proc_user || '—' }}
+          <span class="hint" v-if="status">（UID {{ status.proc_uid }}）</span>
+        </td>
+      </tr>
       <tr><td class="k">存储目录</td><td class="mono">{{ state.storage.dir || '—' }}</td></tr>
       <tr>
         <td class="k">yt-dlp</td>

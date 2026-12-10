@@ -30,6 +30,8 @@ type Config struct {
 	Arch          string
 	OS            string
 	AppUser       string
+	ProcessUser   string
+	ProcessUID    int
 	RunUser       string
 	Paths         map[string]string
 	SocketPath    string
@@ -92,6 +94,8 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		"uptime_sec": int64(time.Since(s.Started).Seconds()),
 		"paths":      s.Cfg.Paths,
 		"app_user":   s.Cfg.AppUser,
+		"proc_user":  s.Cfg.ProcessUser,
+		"proc_uid":   s.Cfg.ProcessUID,
 		"run_user":   s.Cfg.RunUser,
 		"is_admin":   r.Header.Get("X-Trim-Isadmin"),
 		"username":   r.Header.Get("X-Trim-Username"),
@@ -505,6 +509,9 @@ func (s *Server) handleDiagnoseAuth(w http.ResponseWriter, r *http.Request) {
 		"api_token_present": s.Cfg.APIToken != "",
 		"accessible_paths":  s.Cfg.Authorized,
 		"share_paths":       s.Cfg.SharePaths,
+		"app_user":          s.Cfg.AppUser,
+		"proc_user":         s.Cfg.ProcessUser,
+		"proc_uid":          s.Cfg.ProcessUID,
 	}
 	meta := map[string]any{"path": s.Cfg.MetaPath}
 	if s.Cfg.MetaPath != "" {

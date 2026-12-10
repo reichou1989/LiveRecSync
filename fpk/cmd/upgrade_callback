@@ -1,7 +1,5 @@
 #!/bin/bash
-# 升级后：启动服务
+# 升级后：只做文件准备，服务由系统在升级完成后重启
 set -u
-DIR="$(cd "$(dirname "$0")" && pwd)"
 chmod 0755 "${TRIM_APPDEST}/server/liverecsync" 2>/dev/null || true
-"$DIR/main" start
-exit $?
+exit 0
