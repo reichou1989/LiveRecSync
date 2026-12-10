@@ -1,0 +1,7 @@
+#!/bin/bash
+# 安装后：启动服务
+set -u
+DIR="$(cd "$(dirname "$0")" && pwd)"
+chmod 0755 "${TRIM_APPDEST}/server/liverecsync" 2>/dev/null || true
+"$DIR/main" start
+exit $?

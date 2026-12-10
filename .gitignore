@@ -1,0 +1,29 @@
+# build outputs
+/bin/
+/dist/
+/build/
+/归档/
+*.exe
+*.fpk
+*.tar.gz
+*.zip
+
+# bundled binaries and frontend build output (fetched/built by scripts)
+/fpk/app/server/
+/web/dist/
+/web/node_modules/
+
+# local data and test material (must not be committed)
+/实测录像/
+/_dl_dlr/
+/上架材料/
+/data/
+*.log
+*.db
+*.sqlite
+
+# secrets
+.env
+*.key
+*.pem
+secrets/

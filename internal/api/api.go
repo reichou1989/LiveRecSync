@@ -1,0 +1,546 @@
+package api
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"liverecsync/internal/deps"
+	"liverecsync/internal/model"
+	"liverecsync/internal/platform"
+	"liverecsync/internal/resolve"
+	"liverecsync/internal/secret"
+	"liverecsync/internal/store"
+	"liverecsync/internal/version"
+)
+
+type Config struct {
+	Version       string
+	Arch          string
+	OS            string
+	AppUser       string
+	RunUser       string
+	Paths         map[string]string
+	SocketPath    string
+	StorageDir    string
+	StorageSource string
+	UDPPort       int
+	UDPOK         bool
+	UDPErr        string
+	Dev           bool
+	FallbackYtdlp string
+	Authorized    []string
+}
+
+type Server struct {
+	Cfg      Config
+	Store    *store.Store
+	Box      *secret.Box
+	Resolver *resolve.Resolver
+	Deps     *deps.Manager
+	Started  time.Time
+
+	hysteriaMu     sync.Mutex
+	hysteriaLatest string
+}
+
+func (s *Server) Routes() *http.ServeMux {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /api/status", s.handleStatus)
+	mux.HandleFunc("GET /api/rooms", s.handleRooms)
+	mux.HandleFunc("POST /api/rooms", s.handleAddRoom)
+	mux.HandleFunc("POST /api/rooms/parse", s.handleParse)
+	mux.HandleFunc("PUT /api/rooms/{id}", s.handleUpdateRoom)
+	mux.HandleFunc("DELETE /api/rooms/{id}", s.handleDeleteRoom)
+	mux.HandleFunc("POST /api/rooms/{id}/check", s.handleCheckRoom)
+	mux.HandleFunc("GET /api/settings", s.handleSettings)
+	mux.HandleFunc("PUT /api/settings", s.handleSaveSettings)
+	mux.HandleFunc("PUT /api/platforms/{id}", s.handlePlatform)
+	mux.HandleFunc("GET /api/deps", s.handleDeps)
+	mux.HandleFunc("POST /api/deps/ytdlp/install", s.handleInstallYtdlp)
+	mux.HandleFunc("POST /api/deps/ytdlp/check", s.handleCheckYtdlp)
+	mux.HandleFunc("POST /api/deps/hysteria/check", s.handleCheckHysteria)
+	return mux
+}
+
+// ---------- status ----------
+
+func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
+	rooms, enabled, _ := s.Store.Counts()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"app":        "liverecsync",
+		"version":    s.Cfg.Version,
+		"arch":       s.Cfg.Arch,
+		"os":         s.Cfg.OS,
+		"pid":        os.Getpid(),
+		"started_at": s.Started.Format(time.RFC3339),
+		"uptime_sec": int64(time.Since(s.Started).Seconds()),
+		"paths":      s.Cfg.Paths,
+		"app_user":   s.Cfg.AppUser,
+		"run_user":   s.Cfg.RunUser,
+		"is_admin":   r.Header.Get("X-Trim-Isadmin"),
+		"username":   r.Header.Get("X-Trim-Username"),
+		"socket":     s.Cfg.SocketPath,
+		"udp":        map[string]any{"port": s.Cfg.UDPPort, "ok": s.Cfg.UDPOK, "err": s.Cfg.UDPErr},
+		"rooms":      map[string]int{"total": rooms, "enabled": enabled},
+		"hysteria":   version.HysteriaCore,
+	})
+}
+
+// ---------- rooms ----------
+
+func (s *Server) handleRooms(w http.ResponseWriter, r *http.Request) {
+	rooms, err := s.Store.Rooms()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if rooms == nil {
+		rooms = []model.Room{}
+	}
+	writeJSON(w, http.StatusOK, rooms)
+}
+
+type parseReq struct {
+	URL string `json:"url"`
+}
+
+func (s *Server) handleParse(w http.ResponseWriter, r *http.Request) {
+	var req parseReq
+	if err := readJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "请求格式不正确")
+		return
+	}
+	pid, roomID, normalized, err := platform.Parse(req.URL)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	res := s.resolveFor(r.Context(), pid, normalized)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"platform":   pid,
+		"room_id":    roomID,
+		"url":        normalized,
+		"resolve":    res,
+		"platform_name": platform.Name(pid),
+	})
+}
+
+type addRoomReq struct {
+	URL        string `json:"url"`
+	Mode       string `json:"mode"`
+	Priority   int    `json:"priority"`
+	Note       string `json:"note"`
+	AnchorName string `json:"anchor_name"`
+}
+
+func (s *Server) handleAddRoom(w http.ResponseWriter, r *http.Request) {
+	var req addRoomReq
+	if err := readJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "请求格式不正确")
+		return
+	}
+	pid, roomID, normalized, err := platform.Parse(req.URL)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	mode := req.Mode
+	if mode != "remote" {
+		mode = "local"
+	}
+	priority := req.Priority
+	if priority < 1 || priority > 5 {
+		priority = 3
+	}
+	anchor := strings.TrimSpace(req.AnchorName)
+	var res *resolve.Result
+	if anchor == "" {
+		res = s.resolveFor(r.Context(), pid, normalized)
+		if res.Anchor != "" {
+			anchor = res.Anchor
+		}
+	}
+	if anchor == "" {
+		anchor = roomID
+	}
+	id, err := s.Store.AddRoom(model.Room{
+		Platform: pid, RoomID: roomID, AnchorName: anchor, URL: normalized,
+		Mode: mode, Priority: priority, Enabled: true, Note: strings.TrimSpace(req.Note),
+	})
+	if err != nil {
+		if strings.Contains(err.Error(), "UNIQUE") {
+			writeError(w, http.StatusConflict, "这个直播间已经添加过了")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	room, _ := s.Store.Room(id)
+	s.Store.LogEvent("info", "room", "添加直播间 "+anchor, id)
+	writeJSON(w, http.StatusOK, map[string]any{"room": room, "resolve": res})
+}
+
+type updateRoomReq struct {
+	AnchorName string `json:"anchor_name"`
+	Mode       string `json:"mode"`
+	Priority   int    `json:"priority"`
+	Enabled    *bool  `json:"enabled"`
+	Note       string `json:"note"`
+}
+
+func (s *Server) handleUpdateRoom(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "房间 ID 不正确")
+		return
+	}
+	room, err := s.Store.Room(id)
+	if err != nil {
+		writeError(w, http.StatusNotFound, "直播间不存在")
+		return
+	}
+	var req updateRoomReq
+	if err := readJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "请求格式不正确")
+		return
+	}
+	if strings.TrimSpace(req.AnchorName) != "" {
+		room.AnchorName = strings.TrimSpace(req.AnchorName)
+	}
+	if req.Mode == "local" || req.Mode == "remote" {
+		room.Mode = req.Mode
+	}
+	if req.Priority >= 1 && req.Priority <= 5 {
+		room.Priority = req.Priority
+	}
+	if req.Enabled != nil {
+		room.Enabled = *req.Enabled
+	}
+	room.Note = strings.TrimSpace(req.Note)
+	if err := s.Store.UpdateRoom(*room); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, room)
+}
+
+func (s *Server) handleDeleteRoom(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "房间 ID 不正确")
+		return
+	}
+	if err := s.Store.DeleteRoom(id); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleCheckRoom(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "房间 ID 不正确")
+		return
+	}
+	room, err := s.Store.Room(id)
+	if err != nil {
+		writeError(w, http.StatusNotFound, "直播间不存在")
+		return
+	}
+	res := s.resolveFor(r.Context(), room.Platform, room.URL)
+	if res.Anchor != "" && res.Anchor != room.AnchorName {
+		room.AnchorName = res.Anchor
+		_ = s.Store.UpdateRoom(*room)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"room": room, "resolve": res})
+}
+
+// resolveFor runs yt-dlp with the platform's stored cookie and proxy.
+func (s *Server) resolveFor(ctx context.Context, platformID, pageURL string) *resolve.Result {
+	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	defer cancel()
+
+	var cookie, proxy string
+	ck, _, _, err := s.Store.PlatformSecrets(platformID)
+	if err == nil {
+		if v, e := s.Box.Open(ck); e == nil {
+			cookie = v
+		}
+	}
+	states, _ := s.Store.Platforms()
+	for _, st := range states {
+		if st.ID == platformID && st.UseProxy {
+			if blob, e := s.Store.Proxy(); e == nil {
+				if v, e2 := s.Box.Open(blob); e2 == nil {
+					proxy = v
+				}
+			}
+		}
+	}
+	return s.resolverWithYtdlp().Resolve(ctx, platformID, pageURL, cookie, proxy)
+}
+
+// resolverWithYtdlp returns a resolver copy pointing at the managed yt-dlp,
+// falling back to a bundled or system binary.
+func (s *Server) resolverWithYtdlp() *resolve.Resolver {
+	r := *s.Resolver
+	if p := s.Deps.Path(); p != "" {
+		r.Ytdlp = p
+	} else if s.Cfg.FallbackYtdlp != "" {
+		r.Ytdlp = s.Cfg.FallbackYtdlp
+	}
+	return &r
+}
+
+// ---------- settings ----------
+
+func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
+	settings, err := s.Store.Settings()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	plats, err := s.Store.Platforms()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	hasProxy := false
+	if blob, err := s.Store.Proxy(); err == nil && len(blob) > 0 {
+		hasProxy = true
+	}
+	yt := s.Deps.State()
+	ytOK, ytVer, ytPath := yt.Installed, yt.Version, yt.Path
+	if !ytOK && s.Cfg.FallbackYtdlp != "" {
+		if fi, err := os.Stat(s.Cfg.FallbackYtdlp); err == nil && !fi.IsDir() {
+			ytOK, ytVer, ytPath = true, "内置/系统", s.Cfg.FallbackYtdlp
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"settings":  settings,
+		"platforms": plats,
+		"has_proxy": hasProxy,
+		"storage":   map[string]any{"dir": s.effectiveStorage(settings), "source": s.storageSource(settings), "authorized": s.Cfg.Authorized},
+		"ytdlp":     map[string]any{"ok": ytOK, "version": ytVer, "path": ytPath, "managed": yt.Installed},
+	})
+}
+
+type saveSettingsReq struct {
+	Settings model.Settings `json:"settings"`
+	ProxyURL *string        `json:"proxy_url"`
+}
+
+func (s *Server) handleSaveSettings(w http.ResponseWriter, r *http.Request) {
+	var req saveSettingsReq
+	if err := readJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "请求格式不正确")
+		return
+	}
+	st := req.Settings
+	if err := validateSettings(&st); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err := s.Store.SaveSettings(st); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if req.ProxyURL != nil {
+		blob, err := s.Box.Seal(strings.TrimSpace(*req.ProxyURL))
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "保存代理失败")
+			return
+		}
+		if err := s.Store.SetProxy(blob); err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+type platformReq struct {
+	UseProxy *bool   `json:"use_proxy"`
+	Cookie   *string `json:"cookie"`
+	Username *string `json:"username"`
+	Password *string `json:"password"`
+}
+
+func (s *Server) handlePlatform(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if _, ok := platform.Get(id); !ok {
+		writeError(w, http.StatusNotFound, "平台不存在")
+		return
+	}
+	var req platformReq
+	if err := readJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "请求格式不正确")
+		return
+	}
+	upd := store.PlatformUpdate{}
+	if req.UseProxy != nil {
+		upd.UseProxy = *req.UseProxy
+	} else {
+		// keep current value
+		states, _ := s.Store.Platforms()
+		for _, st := range states {
+			if st.ID == id {
+				upd.UseProxy = st.UseProxy
+			}
+		}
+	}
+	seal := func(p *string) (*[]byte, error) {
+		if p == nil {
+			return nil, nil
+		}
+		b, err := s.Box.Seal(strings.TrimSpace(*p))
+		if err != nil {
+			return nil, err
+		}
+		return &b, nil
+	}
+	var err error
+	if upd.Cookie, err = seal(req.Cookie); err != nil {
+		writeError(w, http.StatusInternalServerError, "加密失败")
+		return
+	}
+	if upd.Username, err = seal(req.Username); err != nil {
+		writeError(w, http.StatusInternalServerError, "加密失败")
+		return
+	}
+	if upd.Password, err = seal(req.Password); err != nil {
+		writeError(w, http.StatusInternalServerError, "加密失败")
+		return
+	}
+	if err := s.Store.SetPlatform(id, upd); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+// ---------- helpers ----------
+
+func (s *Server) effectiveStorage(st model.Settings) string {
+	if strings.TrimSpace(st.StorageDir) != "" {
+		return st.StorageDir
+	}
+	return s.Cfg.StorageDir
+}
+
+func (s *Server) storageSource(st model.Settings) string {
+	if strings.TrimSpace(st.StorageDir) != "" {
+		return "settings"
+	}
+	return s.Cfg.StorageSource
+}
+
+func validateSettings(st *model.Settings) error {
+	clamp := func(v *int, lo, hi int) {
+		if *v < lo {
+			*v = lo
+		}
+		if *v > hi {
+			*v = hi
+		}
+	}
+	clamp(&st.SegmentMinutes, 10, 360)
+	clamp(&st.GapMinutes, 1, 60)
+	clamp(&st.CheckSeconds, 30, 600)
+	clamp(&st.PauseFailures, 3, 50)
+	clamp(&st.LogRetention, 1, 365)
+	clamp(&st.UDPPort, 1024, 65535)
+	clamp(&st.BandwidthMbps, 0, 200)
+	st.Line1Host = strings.TrimSpace(st.Line1Host)
+	st.Line2Host = strings.TrimSpace(st.Line2Host)
+	st.StorageDir = strings.TrimSpace(st.StorageDir)
+	if st.StorageDir != "" {
+		fi, err := os.Stat(st.StorageDir)
+		if err != nil || !fi.IsDir() {
+			return fmt.Errorf("存储目录不存在：%s", st.StorageDir)
+		}
+		probe := filepath.Join(st.StorageDir, ".liverecsync-write-test")
+		if err := os.WriteFile(probe, []byte("ok"), 0o644); err != nil {
+			return fmt.Errorf("存储目录不可写：%s", st.StorageDir)
+		}
+		_ = os.Remove(probe)
+	}
+	return nil
+}
+
+// ---------- dependencies ----------
+
+func (s *Server) handleDeps(w http.ResponseWriter, r *http.Request) {
+	s.hysteriaMu.Lock()
+	latest := s.hysteriaLatest
+	s.hysteriaMu.Unlock()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ytdlp":           s.Deps.State(),
+		"hysteria":        version.HysteriaCore,
+		"hysteria_latest": latest,
+	})
+}
+
+func (s *Server) handleCheckHysteria(w http.ResponseWriter, r *http.Request) {
+	v, err := deps.LatestTag(r.Context(), "apernet/hysteria")
+	if err != nil {
+		writeError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	s.hysteriaMu.Lock()
+	s.hysteriaLatest = v
+	s.hysteriaMu.Unlock()
+	writeJSON(w, http.StatusOK, map[string]any{"latest": v, "current": version.HysteriaCore})
+}
+
+type installYtdlpReq struct {
+	Version string `json:"version"`
+}
+
+func (s *Server) handleInstallYtdlp(w http.ResponseWriter, r *http.Request) {
+	var req installYtdlpReq
+	_ = readJSON(r, &req)
+	if err := s.Deps.Install(strings.TrimSpace(req.Version)); err != nil {
+		writeError(w, http.StatusConflict, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleCheckYtdlp(w http.ResponseWriter, r *http.Request) {
+	v, err := s.Deps.CheckLatest(r.Context())
+	if err != nil {
+		writeError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"latest": v})
+}
+
+func writeJSON(w http.ResponseWriter, code int, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func writeError(w http.ResponseWriter, code int, msg string) {
+	writeJSON(w, code, map[string]string{"error": msg})
+}
+
+func readJSON(r *http.Request, v any) error {
+	defer r.Body.Close()
+	dec := json.NewDecoder(http.MaxBytesReader(nil, r.Body, 1<<20))
+	if err := dec.Decode(v); err != nil {
+		return err
+	}
+	return nil
+}

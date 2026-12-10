@@ -1,0 +1,17 @@
+{
+  ".url": {
+    "liverecsync.main": {
+      "title": "直播录传",
+      "icon": "images/icon_{0}.png",
+      "type": "iframe",
+      "protocol": "",
+      "gatewayPrefix": "/app/liverecsync",
+      "gatewaySocket": "app.sock",
+      "url": "/app/liverecsync",
+      "allUsers": false,
+      "control": {
+        "accessPerm": "readonly"
+      }
+    }
+  }
+}

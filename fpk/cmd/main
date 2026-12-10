@@ -1,0 +1,93 @@
+#!/bin/bash
+# 直播录传 LiveRecSync - 生命周期脚本
+set -u
+
+LOG_FILE="${TRIM_PKGVAR}/app.log"
+PID_FILE="${TRIM_PKGVAR}/app.pid"
+SOCKET_PATH="${TRIM_APPDEST}/app.sock"
+BIN="${TRIM_APPDEST}/server/liverecsync"
+
+log_msg() {
+  echo "$(date '+%Y-%m-%d %H:%M:%S') - $1" >> "$LOG_FILE"
+}
+
+fail_msg() {
+  if [ -n "${TRIM_TEMP_LOGFILE:-}" ]; then
+    echo "$1" > "$TRIM_TEMP_LOGFILE"
+  fi
+}
+
+is_running() {
+  [ -f "$PID_FILE" ] || return 1
+  local pid
+  pid="$(head -n 1 "$PID_FILE" 2>/dev/null | tr -d '[:space:]')"
+  [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null
+}
+
+start_app() {
+  if is_running; then
+    return 0
+  fi
+  if [ ! -f "$BIN" ]; then
+    fail_msg "程序文件缺失：$BIN"
+    log_msg "start failed: missing $BIN"
+    return 1
+  fi
+  # Packages built on Windows may lose the executable bit; restore it when we own the file.
+  chmod 0755 "$BIN" 2>/dev/null || true
+  log_msg "starting $BIN"
+  "$BIN" >> "$LOG_FILE" 2>&1 &
+  echo "$!" > "$PID_FILE"
+  local i=0
+  while [ "$i" -lt 30 ]; do
+    if [ -S "$SOCKET_PATH" ]; then
+      log_msg "started pid=$(cat "$PID_FILE")"
+      return 0
+    fi
+    if ! is_running; then
+      break
+    fi
+    sleep 0.5
+    i=$((i + 1))
+  done
+  fail_msg "应用启动失败，请查看日志：$LOG_FILE"
+  log_msg "start failed"
+  return 1
+}
+
+stop_app() {
+  if ! is_running; then
+    rm -f "$PID_FILE" "$SOCKET_PATH"
+    return 0
+  fi
+  local pid
+  pid="$(head -n 1 "$PID_FILE" | tr -d '[:space:]')"
+  log_msg "stopping pid=$pid"
+  kill -TERM "$pid" 2>/dev/null
+  local i=0
+  while kill -0 "$pid" 2>/dev/null && [ "$i" -lt 20 ]; do
+    sleep 0.5
+    i=$((i + 1))
+  done
+  if kill -0 "$pid" 2>/dev/null; then
+    kill -KILL "$pid" 2>/dev/null
+  fi
+  rm -f "$PID_FILE" "$SOCKET_PATH"
+  log_msg "stopped"
+  return 0
+}
+
+case "${1:-}" in
+  start) start_app ;;
+  stop) stop_app ;;
+  status)
+    if is_running; then
+      exit 0
+    else
+      exit 3
+    fi
+    ;;
+  *)
+    exit 1
+    ;;
+esac

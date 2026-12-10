@@ -1,0 +1,5 @@
+#!/bin/bash
+# 安装前：准备运行目录
+set -u
+mkdir -p "${TRIM_PKGVAR}/logs" 2>/dev/null || true
+exit 0
