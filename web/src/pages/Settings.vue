@@ -1,6 +1,6 @@
 <script setup>
 import { ref, computed, watch, onMounted, inject } from 'vue'
-import TrimApp from '@trimjs/web-app'
+import { TrimApp } from '../vendor/trim-web-app.esm.js'
 import { put, post } from '../api'
 import { state, loadSettings, loadDeps } from '../store'
 
@@ -36,7 +36,7 @@ watch(
 
 let sdk = null
 try {
-  sdk = new TrimApp({ appName: 'liverecsync' })
+  sdk = new TrimApp()
 } catch (e) {
   sdk = null
 }
@@ -68,25 +68,17 @@ async function pickStorage() {
     notify('目录选择需要在飞牛应用窗口中使用')
     return
   }
-  const params = { title: '选择录像存储目录', okText: '授权并使用', sidebarGroup: ['myFiles'] }
-  let res
   try {
-    res = await sdk.pickSharedFile(params)
-  } catch (e) {
-    // 应用共享授权可能被宿主限制，改用当前用户的目录授权再试一次
-    try {
-      res = await sdk.pickUserFile({ ...params, directory: true })
-    } catch (e2) {
-      notify('目录授权失败：' + (e2 && e2.message ? e2.message : e2))
-      return
+    const res = await sdk.pickUserFile({ directory: true, title: '选择录像存储目录' })
+    if (res && res.code === 0 && res.data && res.data.length) {
+      form.value.storage_dir = res.data[0]
+      await save()
+      notify('已授权并保存：' + res.data[0])
+    } else if (res && res.code !== 0) {
+      notify((res.msg || '未完成授权') + '（错误码 ' + res.code + '）')
     }
-  }
-  if (res && res.code === 0 && res.data && res.data.length) {
-    form.value.storage_dir = res.data[0]
-    await save()
-    notify('已授权并保存：' + res.data[0])
-  } else if (res && res.code !== 0) {
-    notify((res.msg || '未完成授权') + '（错误码 ' + res.code + '）')
+  } catch (e) {
+    notify('目录授权失败：' + (e && e.message ? e.message : e))
   }
 }
 

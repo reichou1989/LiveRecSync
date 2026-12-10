@@ -2,6 +2,11 @@
 
 每次发版都会在 `归档/<版本>/` 保存安装包和构建信息（版本、架构、时间、大小、SHA-256）。
 
+## 0.0.11（2026-12-11）
+- 目录授权改为参考"文件搬运工"的做法：内置同款 SDK（vendor/trim-web-app.esm.js），调用 `pickUserFile({directory:true})`，不再使用 sharedAccess
+- `config/resource` 只声明 `trim.file.userAccess`
+- 修复：新版 SDK 把授权错误作为返回值而非异常，之前失败时不会进入回退分支
+
 ## 0.0.10（2026-12-11）
 - 目录授权：共享授权失败时自动改用"当前用户目录授权"（新增 `trim.file.userAccess`）
 - 目录选择器限制为 myFiles 单选（宿主扩展模式的要求）
