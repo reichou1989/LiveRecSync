@@ -27,11 +27,17 @@ jobs:
             tar -C out -czf "out/liverecsync-vps_linux_${arch}.tar.gz" liverecsync-vps
             ( cd out && sha256sum "liverecsync-vps_linux_${arch}.tar.gz" > "liverecsync-vps_linux_${arch}.tar.gz.sha256" )
           done
+          rm -f out/liverecsync-vps
           cp deploy/install-vps.sh out/install-vps.sh
           ls -la out
       - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "${GITHUB_REF_NAME}" out/* \
+          gh release create "${GITHUB_REF_NAME}" \
+            out/liverecsync-vps_linux_amd64.tar.gz \
+            out/liverecsync-vps_linux_amd64.tar.gz.sha256 \
+            out/liverecsync-vps_linux_arm64.tar.gz \
+            out/liverecsync-vps_linux_arm64.tar.gz.sha256 \
+            out/install-vps.sh \
             --title "${GITHUB_REF_NAME}" --generate-notes
