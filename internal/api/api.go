@@ -522,6 +522,7 @@ func (s *Server) handleDiagnoseAuth(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	out["meta"] = meta
+	out["appmeta"] = s.compareAppMeta()
 	for _, req := range []string{"trim.file.getUserAccessibleFolders", "trim.file.getSharedAccessibleFolders"} {
 		res, err := s.callOpenAPI(req)
 		if err != nil {
@@ -531,6 +532,65 @@ func (s *Server) handleDiagnoseAuth(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	writeJSON(w, http.StatusOK, out)
+}
+
+// compareAppMeta inspects the installed metadata of our app and a known-good
+// reference app (autofilemover) to see how permissions are registered.
+func (s *Server) compareAppMeta() map[string]any {
+	out := map[string]any{"list": dirNames("/vol1/@appmeta")}
+	for _, app := range []string{"liverecsync", "autofilemover"} {
+		base := "/vol1/@appmeta/" + app
+		info := map[string]any{
+			"files":    dirNames(base),
+			"contents": readSmallDir(base, 8192, 10),
+			"resource": readSmallFile("/var/apps/"+app+"/config/resource", 8192),
+			"manifest": readSmallFile("/var/apps/"+app+"/manifest", 16384),
+		}
+		out[app] = info
+	}
+	return out
+}
+
+func dirNames(path string) any {
+	ents, err := os.ReadDir(path)
+	if err != nil {
+		return map[string]string{"error": err.Error()}
+	}
+	var names []string
+	for _, e := range ents {
+		names = append(names, e.Name())
+	}
+	return names
+}
+
+func readSmallDir(path string, max int, limit int) map[string]string {
+	out := map[string]string{}
+	ents, err := os.ReadDir(path)
+	if err != nil {
+		out["error"] = err.Error()
+		return out
+	}
+	for i, e := range ents {
+		if i >= limit || e.IsDir() {
+			break
+		}
+		if b := readSmallFile(path+"/"+e.Name(), max); b != "" {
+			out[e.Name()] = b
+		}
+	}
+	return out
+}
+
+func readSmallFile(path string, max int) string {
+	fi, err := os.Stat(path)
+	if err != nil || fi.IsDir() || fi.Size() > int64(max) {
+		return ""
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return ""
+	}
+	return string(b)
 }
 
 func (s *Server) callOpenAPI(reqName string) (map[string]any, error) {
