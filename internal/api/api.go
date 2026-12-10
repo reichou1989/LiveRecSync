@@ -3,6 +3,7 @@ package api
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -523,6 +524,23 @@ func (s *Server) handleDiagnoseAuth(w http.ResponseWriter, r *http.Request) {
 	}
 	out["meta"] = meta
 	out["appmeta"] = s.compareAppMeta()
+	// The API token is usually a JWT; show its claims (never the signature) so
+	// the granted scopes can be checked from the UI.
+	if tok := s.Cfg.APIToken; tok != "" {
+		parts := strings.Split(tok, ".")
+		if len(parts) == 3 {
+			if b, err := base64.RawURLEncoding.DecodeString(parts[1]); err == nil {
+				var claims any
+				if json.Unmarshal(b, &claims) == nil {
+					out["token_claims"] = claims
+				} else {
+					out["token_claims"] = string(b)
+				}
+			}
+		} else if len(tok) > 16 {
+			out["token_prefix"] = tok[:8] + "…" + tok[len(tok)-8:]
+		}
+	}
 	for _, req := range []string{"trim.file.getUserAccessibleFolders", "trim.file.getSharedAccessibleFolders"} {
 		res, err := s.callOpenAPI(req)
 		if err != nil {

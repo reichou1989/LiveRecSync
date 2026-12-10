@@ -2,6 +2,10 @@
 
 每次发版都会在 `归档/<版本>/` 保存安装包和构建信息（版本、架构、时间、大小、SHA-256）。
 
+## 0.0.15（2026-12-11，未签名）
+- 移除不需要的 nodejs_v22 依赖（0.0.14 的诊断性尝试，项目本身不依赖 Node）
+- 保留与 liverecorder 一致的目录授权方式：sharedAccess + pickSharedFile（sidebarGroup + creatable），失败回退 pickUserFile
+
 ## 0.0.14（2026-12-11，未签名）
 - 目录授权完全对齐"飞牛录播"（liverecorder）：`pickSharedFile` + sidebarGroup(myFiles/otherShare/external/favorites) + creatable，失败再退回 `pickUserFile`
 - 权限声明改为 sharedAccess + userAcl + path
