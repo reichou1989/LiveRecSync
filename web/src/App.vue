@@ -1,6 +1,7 @@
 <script setup>
 import { ref, computed, onMounted, provide } from 'vue'
 import { state, loadAll, loadStatus, loadSessions, loadVPS } from './store'
+import logoUrl from './assets/logo.png'
 import Overview from './pages/Overview.vue'
 import Rooms from './pages/Rooms.vue'
 import Sessions from './pages/Sessions.vue'
@@ -33,7 +34,7 @@ onMounted(async () => {
   <header class="top">
     <div class="top-inner">
       <div class="brand">
-        <span class="logo">◉</span>
+        <img class="logo-img" :src="logoUrl" alt="直播录传" />
         <h1>直播录传</h1>
         <span class="pill" v-if="state.status">v{{ state.status.version }}</span>
       </div>

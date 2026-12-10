@@ -1,0 +1,37 @@
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  vps:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Build VPS packages
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          for arch in amd64 arm64; do
+            CGO_ENABLED=0 GOOS=linux GOARCH=$arch go build -trimpath \
+              -ldflags "-s -w -X main.version=${GITHUB_REF_NAME}" \
+              -o out/liverecsync-vps ./cmd/vps
+            tar -C out -czf "out/liverecsync-vps_linux_${arch}.tar.gz" liverecsync-vps
+            ( cd out && sha256sum "liverecsync-vps_linux_${arch}.tar.gz" > "liverecsync-vps_linux_${arch}.tar.gz.sha256" )
+          done
+          cp deploy/install-vps.sh out/install-vps.sh
+          ls -la out
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" out/* \
+            --title "${GITHUB_REF_NAME}" --generate-notes
