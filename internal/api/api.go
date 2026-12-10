@@ -3,6 +3,7 @@ package api
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -25,6 +26,7 @@ import (
 	"liverecsync/internal/recorder"
 	"liverecsync/internal/resolve"
 	"liverecsync/internal/sched"
+	"liverecsync/internal/tunnel"
 	"liverecsync/internal/secret"
 	"liverecsync/internal/store"
 	"liverecsync/internal/version"
@@ -63,6 +65,7 @@ type Server struct {
 	Tools    media.Tools
 	Cred     *cred.Provider
 	Sched    *sched.Scheduler
+	Tunnel   *tunnel.Server
 	Started  time.Time
 
 	hysteriaMu     sync.Mutex
@@ -97,6 +100,10 @@ func (s *Server) Routes() *http.ServeMux {
 	mux.HandleFunc("POST /api/rooms/{id}/stop", s.handleStopRoom)
 	mux.HandleFunc("POST /api/debug/record", s.handleDebugRecord)
 	mux.HandleFunc("POST /api/proxy/test", s.handleProxyTest)
+	mux.HandleFunc("GET /api/vps", s.handleVPSList)
+	mux.HandleFunc("POST /api/vps", s.handleVPSCreate)
+	mux.HandleFunc("DELETE /api/vps/{id}", s.handleVPSDelete)
+	mux.HandleFunc("POST /api/vps/{id}/token", s.handleVPSToken)
 	return mux
 }
 
@@ -978,6 +985,160 @@ func parseExitIP(s string) string {
 		return ""
 	}
 	return s
+}
+
+
+// ---------- VPS ----------
+
+func (s *Server) handleVPSList(w http.ResponseWriter, r *http.Request) {
+	rows, err := s.Store.VPSList()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	out := make([]map[string]any, 0, len(rows))
+	for _, v := range rows {
+		online := false
+		var stats any
+		if s.Tunnel != nil {
+			if t := s.Tunnel.Online(v.ID); !t.IsZero() && time.Since(t) < 35*time.Second {
+				online = true
+			}
+			if st, ok := s.Tunnel.Stats(v.ID); ok {
+				stats = st
+			}
+		}
+		if !online && v.LastSeen > 0 && time.Since(time.Unix(v.LastSeen, 0)) < 35*time.Second {
+			online = true
+		}
+		out = append(out, map[string]any{
+			"id": v.ID, "name": v.Name, "online": online, "last_seen": v.LastSeen,
+			"version": v.Version, "arch": v.Arch, "hostname": v.Hostname, "stats": stats,
+		})
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (s *Server) handleVPSCreate(w http.ResponseWriter, r *http.Request) {
+	if s.Tunnel == nil {
+		writeError(w, http.StatusConflict, "回传未开启，请先在 网络 → 回传 打开并保存")
+		return
+	}
+	var req struct {
+		Name string `json:"name"`
+	}
+	_ = readJSON(r, &req)
+	name := strings.TrimSpace(req.Name)
+	if name == "" {
+		name = "VPS"
+	}
+	password := randToken(18)
+	token := randToken(24)
+	pwEnc, err := s.Box.Seal(password)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "加密失败")
+		return
+	}
+	tokEnc, err := s.Box.Seal(token)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "加密失败")
+		return
+	}
+	id, err := s.Store.AddVPS(name, pwEnc, tokEnc, time.Now().Add(30*time.Minute).Unix())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	cmd, err := s.installCommand(token)
+	if err != nil {
+		_ = s.Store.DeleteVPS(id)
+		writeError(w, http.StatusConflict, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"id": id, "token": token, "command": cmd})
+}
+
+func (s *Server) handleVPSDelete(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "ID 不正确")
+		return
+	}
+	if err := s.Store.DeleteVPS(id); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleVPSToken(w http.ResponseWriter, r *http.Request) {
+	if s.Tunnel == nil {
+		writeError(w, http.StatusConflict, "回传未开启")
+		return
+	}
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "ID 不正确")
+		return
+	}
+	if _, err := s.Store.VPSByID(id); err != nil {
+		writeError(w, http.StatusNotFound, "VPS 不存在")
+		return
+	}
+	token := randToken(24)
+	tokEnc, err := s.Box.Seal(token)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "加密失败")
+		return
+	}
+	if err := s.Store.NewVPSToken(id, tokEnc, time.Now().Add(30*time.Minute).Unix()); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	cmd, err := s.installCommand(token)
+	if err != nil {
+		writeError(w, http.StatusConflict, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"token": token, "command": cmd})
+}
+
+func (s *Server) installCommand(token string) (string, error) {
+	st, _ := s.Store.Settings()
+	var hosts []string
+	for _, l := range st.Lines {
+		h := strings.TrimSpace(l.Host)
+		if h == "" {
+			h = strings.TrimSpace(l.IP)
+		}
+		if h != "" {
+			hosts = append(hosts, strings.TrimPrefix(strings.TrimPrefix(h, "http://"), "https://"))
+		}
+	}
+	for _, h := range []string{st.Line1Host, st.Line2Host} {
+		if strings.TrimSpace(h) != "" {
+			hosts = append(hosts, strings.TrimSpace(h))
+		}
+	}
+	if len(hosts) == 0 {
+		return "", fmt.Errorf("请先在 网络 → 回传 里配置至少一条线路（域名或 IP）")
+	}
+	obfs := ""
+	fp := ""
+	if s.Tunnel != nil {
+		obfs = s.Tunnel.Obfs()
+		fp = s.Tunnel.Fingerprint()
+	}
+	return fmt.Sprintf("curl -fsSL https://github.com/reichou1989/LiveRecSync/releases/latest/download/install-vps.sh | sudo bash -s -- --token %s --hosts %s --port %d --obfs %s --pin %s",
+		token, strings.Join(hosts, ","), st.UDPPort, obfs, fp), nil
+}
+
+func randToken(n int) string {
+	b := make([]byte, n)
+	if _, err := rand.Read(b); err != nil {
+		return strconv.FormatInt(time.Now().UnixNano(), 36)
+	}
+	return base64.RawURLEncoding.EncodeToString(b)
 }
 
 func (s *Server) handleCheckHysteria(w http.ResponseWriter, r *http.Request) {

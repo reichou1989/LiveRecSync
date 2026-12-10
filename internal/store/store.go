@@ -73,6 +73,22 @@ func (s *Store) migrate() error {
 			size INTEGER NOT NULL DEFAULT 0,
 			duration INTEGER NOT NULL DEFAULT 0,
 			kind TEXT NOT NULL DEFAULT 'local')`,
+		`CREATE TABLE IF NOT EXISTS vps (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			name TEXT NOT NULL,
+			password_enc BLOB NOT NULL,
+			state TEXT NOT NULL DEFAULT 'offline',
+			last_seen INTEGER NOT NULL DEFAULT 0,
+			version TEXT NOT NULL DEFAULT '',
+			arch TEXT NOT NULL DEFAULT '',
+			hostname TEXT NOT NULL DEFAULT '',
+			created_at INTEGER NOT NULL)`,
+		`CREATE TABLE IF NOT EXISTS vps_tokens (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			vps_id INTEGER NOT NULL,
+			token_enc BLOB NOT NULL,
+			expires_at INTEGER NOT NULL,
+			used_at INTEGER NOT NULL DEFAULT 0)`,
 		`CREATE TABLE IF NOT EXISTS events (
 			id INTEGER PRIMARY KEY AUTOINCREMENT,
 			ts INTEGER NOT NULL,
@@ -385,4 +401,115 @@ func (s *Store) LastFileOfSession(sessionID int64) (*model.File, error) {
 		return nil, err
 	}
 	return &f, nil
+}
+
+// ---------- VPS ----------
+
+type VPSRow struct {
+	ID            int64
+	Name          string
+	PasswordEnc   []byte
+	State         string
+	LastSeen      int64
+	Version       string
+	Arch          string
+	Hostname      string
+	CreatedAt     int64
+}
+
+func (s *Store) AddVPS(name string, passwordEnc, tokenEnc []byte, tokenExpires int64) (int64, error) {
+	res, err := s.db.Exec(`INSERT INTO vps(name, password_enc, created_at) VALUES(?,?,?)`, name, passwordEnc, time.Now().Unix())
+	if err != nil {
+		return 0, err
+	}
+	id, err := res.LastInsertId()
+	if err != nil {
+		return 0, err
+	}
+	_, err = s.db.Exec(`INSERT INTO vps_tokens(vps_id, token_enc, expires_at) VALUES(?,?,?)`, id, tokenEnc, tokenExpires)
+	return id, err
+}
+
+func (s *Store) VPSList() ([]VPSRow, error) {
+	rows, err := s.db.Query(`SELECT id, name, password_enc, state, last_seen, version, arch, hostname, created_at FROM vps ORDER BY id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []VPSRow
+	for rows.Next() {
+		var v VPSRow
+		if err := rows.Scan(&v.ID, &v.Name, &v.PasswordEnc, &v.State, &v.LastSeen, &v.Version, &v.Arch, &v.Hostname, &v.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, v)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) VPSByID(id int64) (*VPSRow, error) {
+	var v VPSRow
+	err := s.db.QueryRow(`SELECT id, name, password_enc, state, last_seen, version, arch, hostname, created_at FROM vps WHERE id=?`, id).
+		Scan(&v.ID, &v.Name, &v.PasswordEnc, &v.State, &v.LastSeen, &v.Version, &v.Arch, &v.Hostname, &v.CreatedAt)
+	if err != nil {
+		return nil, err
+	}
+	return &v, nil
+}
+
+func (s *Store) DeleteVPS(id int64) error {
+	_, err := s.db.Exec(`DELETE FROM vps WHERE id=?`, id)
+	if err != nil {
+		return err
+	}
+	_, err = s.db.Exec(`DELETE FROM vps_tokens WHERE vps_id=?`, id)
+	return err
+}
+
+func (s *Store) TouchVPS(id int64, state, version, arch, hostname string) {
+	_, _ = s.db.Exec(`UPDATE vps SET state=?, last_seen=?, version=COALESCE(NULLIF(?,''),version), arch=COALESCE(NULLIF(?,''),arch), hostname=COALESCE(NULLIF(?,''),hostname) WHERE id=?`,
+		state, time.Now().Unix(), version, arch, hostname, id)
+}
+
+func (s *Store) MarkVPSOffline(id int64) {
+	_, _ = s.db.Exec(`UPDATE vps SET state='offline' WHERE id=?`, id)
+}
+
+func (s *Store) NewVPSToken(vpsID int64, tokenEnc []byte, expires int64) error {
+	_, err := s.db.Exec(`INSERT INTO vps_tokens(vps_id, token_enc, expires_at) VALUES(?,?,?)`, vpsID, tokenEnc, expires)
+	return err
+}
+
+func (s *Store) VPSPendingTokens(vpsID int64) (int64, error) {
+	var n int64
+	err := s.db.QueryRow(`SELECT COUNT(*) FROM vps_tokens WHERE vps_id=? AND used_at=0`, vpsID).Scan(&n)
+	return n, err
+}
+
+func (s *Store) MarkVPSBootstrap(vpsID int64) {
+	_, _ = s.db.Exec(`UPDATE vps_tokens SET used_at=? WHERE vps_id=? AND used_at=0`, time.Now().Unix(), vpsID)
+}
+
+type VPSTokenRow struct {
+	ID        int64
+	VPSID     int64
+	TokenEnc  []byte
+	ExpiresAt int64
+}
+
+func (s *Store) PendingTokens() ([]VPSTokenRow, error) {
+	rows, err := s.db.Query(`SELECT id, vps_id, token_enc, expires_at FROM vps_tokens WHERE used_at=0 AND expires_at>?`, time.Now().Unix())
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []VPSTokenRow
+	for rows.Next() {
+		var t VPSTokenRow
+		if err := rows.Scan(&t.ID, &t.VPSID, &t.TokenEnc, &t.ExpiresAt); err != nil {
+			return nil, err
+		}
+		out = append(out, t)
+	}
+	return out, rows.Err()
 }

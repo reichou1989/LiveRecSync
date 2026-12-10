@@ -1,13 +1,14 @@
 <script setup>
 import { ref, computed, onMounted, provide } from 'vue'
-import { state, loadAll, loadStatus, loadSessions } from './store'
+import { state, loadAll, loadStatus, loadSessions, loadVPS } from './store'
 import Overview from './pages/Overview.vue'
 import Rooms from './pages/Rooms.vue'
 import Sessions from './pages/Sessions.vue'
+import Vps from './pages/Vps.vue'
 import Settings from './pages/Settings.vue'
 
 const tab = ref('overview')
-const pages = { overview: Overview, rooms: Rooms, sessions: Sessions, settings: Settings }
+const pages = { overview: Overview, rooms: Rooms, vps: Vps, sessions: Sessions, settings: Settings }
 const current = computed(() => pages[tab.value])
 
 const toast = ref('')
@@ -24,6 +25,7 @@ onMounted(async () => {
   await loadAll()
   setInterval(loadStatus, 5000)
   setInterval(loadSessions, 10000)
+  setInterval(loadVPS, 5000)
 })
 </script>
 
@@ -38,6 +40,7 @@ onMounted(async () => {
       <nav class="tabs">
         <div class="tab" :class="{ active: tab === 'overview' }" @click="tab = 'overview'">概览</div>
         <div class="tab" :class="{ active: tab === 'rooms' }" @click="tab = 'rooms'">直播间</div>
+        <div class="tab" :class="{ active: tab === 'vps' }" @click="tab = 'vps'">VPS</div>
         <div class="tab" :class="{ active: tab === 'sessions' }" @click="state.sessions && (tab = 'sessions')">录像</div>
         <div class="tab" :class="{ active: tab === 'settings' }" @click="tab = 'settings'">设置</div>
       </nav>

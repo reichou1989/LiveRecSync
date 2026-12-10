@@ -30,6 +30,7 @@ import (
 	"liverecsync/internal/resolve"
 	"liverecsync/internal/secret"
 	"liverecsync/internal/store"
+	"liverecsync/internal/tunnel"
 	"liverecsync/web"
 )
 
@@ -91,13 +92,40 @@ func main() {
 	}
 
 	var udpConn net.PacketConn
+	var tun *tunnel.Server
+	var udpOK bool
 	var udpErr string
-	udpConn, err = net.ListenPacket("udp", fmt.Sprintf(":%d", udpPort))
-	if err != nil {
-		udpErr = err.Error()
-		log.Printf("udp %d: %v", udpPort, err)
+	if settings.ReturnEnabled {
+		etcDir := e.pkgEtc
+		if e.dev {
+			etcDir = dataDir
+		}
+		tun = tunnel.New(tunnel.Config{
+			CertPath:    filepath.Join(etcDir, "tls.crt"),
+			KeyPath:     filepath.Join(etcDir, "tls.key"),
+			ObfsPath:    filepath.Join(etcDir, "tunnel.obfs"),
+			ControlAddr: "127.0.0.1:38471",
+			Store:       st,
+			Box:         box,
+			Settings:    func() model.Settings { v, _ := st.Settings(); return v },
+			Logf:        log.Printf,
+		})
+		if err := tun.Start(); err != nil {
+			udpErr = err.Error()
+			log.Printf("tunnel start: %v", err)
+			tun = nil
+		} else {
+			udpOK = true
+		}
 	} else {
-		log.Printf("udp %d: listening", udpPort)
+		udpConn, err = net.ListenPacket("udp", fmt.Sprintf(":%d", udpPort))
+		if err != nil {
+			udpErr = err.Error()
+			log.Printf("udp %d: %v", udpPort, err)
+		} else {
+			udpOK = true
+			log.Printf("udp %d: listening (return disabled)", udpPort)
+		}
 	}
 
 	storageDir, storageSource := pickStorage(settings, e)
@@ -146,7 +174,7 @@ func main() {
 			StorageDir:    storageDir,
 			StorageSource: storageSource,
 			UDPPort:       udpPort,
-			UDPOK:         udpConn != nil,
+			UDPOK:         udpOK,
 			UDPErr:        udpErr,
 			Dev:           e.dev,
 			FallbackYtdlp: findYtdlp(e),
@@ -162,6 +190,7 @@ func main() {
 		Rec:      recMgr,
 		Tools:    tools,
 		Cred:     credentials,
+		Tunnel:   tun,
 		Started:  started,
 	}
 
@@ -222,6 +251,9 @@ func main() {
 	_ = srv.Shutdown(ctx)
 	schedCancel()
 	recMgr.StopAll()
+	if tun != nil {
+		tun.Stop()
+	}
 	if udpConn != nil {
 		_ = udpConn.Close()
 	}
