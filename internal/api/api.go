@@ -16,12 +16,15 @@ import (
 	"sync"
 	"time"
 
+	"liverecsync/internal/cred"
 	"liverecsync/internal/deps"
 	"liverecsync/internal/media"
 	"liverecsync/internal/model"
 	"liverecsync/internal/platform"
+	"liverecsync/internal/netx"
 	"liverecsync/internal/recorder"
 	"liverecsync/internal/resolve"
+	"liverecsync/internal/sched"
 	"liverecsync/internal/secret"
 	"liverecsync/internal/store"
 	"liverecsync/internal/version"
@@ -58,10 +61,16 @@ type Server struct {
 	Deps     *deps.Manager
 	Rec      *recorder.Manager
 	Tools    media.Tools
+	Cred     *cred.Provider
+	Sched    *sched.Scheduler
 	Started  time.Time
 
 	hysteriaMu     sync.Mutex
 	hysteriaLatest string
+
+	startMu  sync.Mutex
+	starting map[int64]bool
+	startErr map[int64]string
 }
 
 func (s *Server) Routes() *http.ServeMux {
@@ -87,6 +96,7 @@ func (s *Server) Routes() *http.ServeMux {
 	mux.HandleFunc("POST /api/rooms/{id}/start", s.handleStartRoom)
 	mux.HandleFunc("POST /api/rooms/{id}/stop", s.handleStopRoom)
 	mux.HandleFunc("POST /api/debug/record", s.handleDebugRecord)
+	mux.HandleFunc("POST /api/proxy/test", s.handleProxyTest)
 	return mux
 }
 
@@ -120,8 +130,12 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 
 type roomOut struct {
 	model.Room
-	Recording bool  `json:"recording"`
-	SessionID int64 `json:"session_id"`
+	Recording bool   `json:"recording"`
+	SessionID int64  `json:"session_id"`
+	Live      bool   `json:"live"`
+	LiveAt    int64  `json:"live_at"`
+	Starting  bool   `json:"starting"`
+	StartErr  string `json:"start_error,omitempty"`
 }
 
 func (s *Server) handleRooms(w http.ResponseWriter, r *http.Request) {
@@ -137,6 +151,17 @@ func (s *Server) handleRooms(w http.ResponseWriter, r *http.Request) {
 			o.Recording = s.Rec.IsRecording(v.ID)
 			o.SessionID = s.Rec.SessionID(v.ID)
 		}
+		if s.Sched != nil {
+			st := s.Sched.Live(v.ID)
+			o.Live = st.Live
+			if st.Known {
+				o.LiveAt = st.At.Unix()
+			}
+		}
+		s.startMu.Lock()
+		o.Starting = s.starting[v.ID]
+		o.StartErr = s.startErr[v.ID]
+		s.startMu.Unlock()
 		out = append(out, o)
 	}
 	writeJSON(w, http.StatusOK, out)
@@ -195,13 +220,7 @@ func (s *Server) handleAddRoom(w http.ResponseWriter, r *http.Request) {
 		priority = 3
 	}
 	anchor := strings.TrimSpace(req.AnchorName)
-	var res *resolve.Result
-	if anchor == "" {
-		res = s.resolveFor(r.Context(), pid, normalized)
-		if res.Anchor != "" {
-			anchor = res.Anchor
-		}
-	}
+	needAnchor := anchor == ""
 	if anchor == "" {
 		anchor = roomID
 	}
@@ -217,9 +236,12 @@ func (s *Server) handleAddRoom(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	if needAnchor {
+		go s.fillAnchor(id, pid, normalized, roomID)
+	}
 	room, _ := s.Store.Room(id)
 	s.Store.LogEvent("info", "room", "添加直播间 "+anchor, id)
-	writeJSON(w, http.StatusOK, map[string]any{"room": room, "resolve": res})
+	writeJSON(w, http.StatusOK, map[string]any{"room": room})
 }
 
 type updateRoomReq struct {
@@ -302,25 +324,8 @@ func (s *Server) handleCheckRoom(w http.ResponseWriter, r *http.Request) {
 func (s *Server) resolveFor(ctx context.Context, platformID, pageURL string) *resolve.Result {
 	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
 	defer cancel()
-
-	var cookie, proxy string
-	ck, _, _, err := s.Store.PlatformSecrets(platformID)
-	if err == nil {
-		if v, e := s.Box.Open(ck); e == nil {
-			cookie = v
-		}
-	}
-	states, _ := s.Store.Platforms()
-	for _, st := range states {
-		if st.ID == platformID && st.UseProxy {
-			if blob, e := s.Store.Proxy(); e == nil {
-				if v, e2 := s.Box.Open(blob); e2 == nil {
-					proxy = v
-				}
-			}
-		}
-	}
-	return s.resolverWithYtdlp().Resolve(ctx, platformID, pageURL, cookie, proxy)
+	r := s.resolverWithYtdlp()
+	return s.Cred.CachedResolve(ctx, r, platformID, pageURL)
 }
 
 // resolverWithYtdlp returns a resolver copy pointing at the managed yt-dlp,
@@ -458,6 +463,9 @@ func (s *Server) handlePlatform(w http.ResponseWriter, r *http.Request) {
 	if err := s.Store.SetPlatform(id, upd); err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
+	}
+	if s.Cred != nil {
+		s.Cred.Invalidate(id)
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
@@ -757,26 +765,39 @@ func (s *Server) handleStartRoom(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "直播间不存在")
 		return
 	}
-	res := s.resolveFor(r.Context(), room.Platform, room.URL)
-	if res.Error != "" {
-		writeError(w, http.StatusBadGateway, "解析失败："+res.Error)
+	if s.Rec.IsRecording(id) {
+		writeError(w, http.StatusConflict, "这个直播间正在录制")
 		return
 	}
-	if !res.Live {
-		writeError(w, http.StatusConflict, "直播间未开播")
-		return
-	}
-	ua := ""
-	if v, ok := res.Headers["User-Agent"]; ok {
-		ua = v
-	}
-	settings, _ := s.Store.Settings()
-	sess, err := s.Rec.Start(*room, res.StreamURL, res.Headers, ua, settings.SegmentMinutes)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "session_id": sess.ID})
+	s.setStarting(id, true)
+	go func(room model.Room) {
+		defer s.setStarting(id, false)
+		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		defer cancel()
+		res := s.resolveFor(ctx, room.Platform, room.URL)
+		if res.Error != "" {
+			s.setStartErr(id, "解析失败："+res.Error)
+			s.Store.LogEvent("warn", "record", "开始录制失败："+res.Error, id)
+			return
+		}
+		if !res.Live {
+			s.setStartErr(id, "直播间未开播")
+			return
+		}
+		ua := ""
+		if v, ok := res.Headers["User-Agent"]; ok {
+			ua = v
+		}
+		settings, _ := s.Store.Settings()
+		if _, err := s.Rec.Start(room, res.StreamURL, res.Headers, ua, settings.SegmentMinutes); err != nil {
+			s.setStartErr(id, err.Error())
+			s.Store.LogEvent("warn", "record", "开始录制失败："+err.Error(), id)
+			return
+		}
+		s.setStartErr(id, "")
+		s.Store.LogEvent("info", "record", "开始录制", id)
+	}(*room)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "starting": true})
 }
 
 func (s *Server) handleStopRoom(w http.ResponseWriter, r *http.Request) {
@@ -789,10 +810,11 @@ func (s *Server) handleStopRoom(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "房间 ID 不正确")
 		return
 	}
-	if err := s.Rec.Stop(id); err != nil {
-		writeError(w, http.StatusConflict, err.Error())
-		return
-	}
+	go func() {
+		if err := s.Rec.Stop(id); err != nil {
+			s.Store.LogEvent("warn", "record", "停止录制失败："+err.Error(), id)
+		}
+	}()
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
@@ -825,6 +847,137 @@ func (s *Server) handleDebugRecord(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "session_id": sess.ID})
+}
+
+
+func (s *Server) setStarting(id int64, v bool) {
+	s.startMu.Lock()
+	defer s.startMu.Unlock()
+	if s.starting == nil {
+		s.starting = map[int64]bool{}
+	}
+	s.starting[id] = v
+}
+
+func (s *Server) setStartErr(id int64, msg string) {
+	s.startMu.Lock()
+	defer s.startMu.Unlock()
+	if s.startErr == nil {
+		s.startErr = map[int64]string{}
+	}
+	if msg == "" {
+		delete(s.startErr, id)
+	} else {
+		s.startErr[id] = msg
+	}
+}
+
+func (s *Server) fillAnchor(id int64, platformID, pageURL, fallback string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	res := s.resolveFor(ctx, platformID, pageURL)
+	if res.Anchor == "" {
+		return
+	}
+	room, err := s.Store.Room(id)
+	if err != nil || room.AnchorName != fallback {
+		return
+	}
+	room.AnchorName = res.Anchor
+	_ = s.Store.UpdateRoom(*room)
+}
+
+func (s *Server) handleProxyTest(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		URL string `json:"url"`
+	}
+	_ = readJSON(r, &req)
+	raw := strings.TrimSpace(req.URL)
+	if raw == "" {
+		if blob, err := s.Store.Proxy(); err == nil {
+			if v, e := s.Box.Open(blob); e == nil {
+				raw = v
+			}
+		}
+	}
+	if raw == "" {
+		writeError(w, http.StatusBadRequest, "没有填写代理地址")
+		return
+	}
+	addr, _, err := netx.Parse(raw)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	out := map[string]any{"proxy": addr}
+	start := time.Now()
+	conn, err := net.DialTimeout("tcp", addr, 8*time.Second)
+	if err != nil {
+		out["ok"] = false
+		out["error"] = "连接代理主机失败：" + err.Error()
+		writeJSON(w, http.StatusOK, out)
+		return
+	}
+	out["tcp_ms"] = time.Since(start).Milliseconds()
+	_ = conn.Close()
+
+	client, err := netx.HTTPClient(raw, 15*time.Second)
+	if err != nil {
+		out["ok"] = false
+		out["error"] = err.Error()
+		writeJSON(w, http.StatusOK, out)
+		return
+	}
+	start = time.Now()
+	exit := ""
+	var lastErr error
+	for _, u := range []string{"https://api.ipify.org?format=json", "https://ifconfig.me/ip"} {
+		resp, e := client.Get(u)
+		if e != nil {
+			lastErr = e
+			continue
+		}
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			lastErr = fmt.Errorf("HTTP %d", resp.StatusCode)
+			continue
+		}
+		exit = parseExitIP(string(b))
+		if exit != "" {
+			break
+		}
+	}
+	out["http_ms"] = time.Since(start).Milliseconds()
+	if exit == "" {
+		out["ok"] = false
+		if lastErr != nil {
+			out["error"] = "代理已连通，但访问外网失败：" + lastErr.Error()
+		} else {
+			out["error"] = "代理已连通，但没有拿到出口 IP"
+		}
+	} else {
+		out["ok"] = true
+		out["exit_ip"] = exit
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func parseExitIP(s string) string {
+	s = strings.TrimSpace(s)
+	if strings.HasPrefix(s, "{") {
+		var v struct {
+			IP string `json:"ip"`
+		}
+		if json.Unmarshal([]byte(s), &v) == nil {
+			return strings.TrimSpace(v.IP)
+		}
+		return ""
+	}
+	if len(s) > 64 {
+		return ""
+	}
+	return s
 }
 
 func (s *Server) handleCheckHysteria(w http.ResponseWriter, r *http.Request) {

@@ -7,16 +7,16 @@ import (
 	"sync"
 	"time"
 
+	"liverecsync/internal/cred"
 	"liverecsync/internal/model"
 	"liverecsync/internal/recorder"
 	"liverecsync/internal/resolve"
-	"liverecsync/internal/secret"
 	"liverecsync/internal/store"
 )
 
 type Scheduler struct {
 	Store     *store.Store
-	Box       *secret.Box
+	Cred      *cred.Provider
 	Resolver  *resolve.Resolver
 	Rec       *recorder.Manager
 	Settings  func() model.Settings
@@ -27,15 +27,27 @@ type Scheduler struct {
 	next         map[int64]time.Time
 	fails        map[int64]int
 	notLiveSince map[int64]time.Time
+	live         map[int64]liveEntry
 }
 
-func New(st *store.Store, box *secret.Box, res *resolve.Resolver, rec *recorder.Manager, settings func() model.Settings, ytdlp func() string, logf func(string, ...any)) *Scheduler {
+type liveEntry struct {
+	live bool
+	at   time.Time
+}
+
+type LiveState struct {
+	Live  bool
+	At    time.Time
+	Known bool
+}
+
+func New(st *store.Store, cp *cred.Provider, res *resolve.Resolver, rec *recorder.Manager, settings func() model.Settings, ytdlp func() string, logf func(string, ...any)) *Scheduler {
 	if logf == nil {
 		logf = func(string, ...any) {}
 	}
 	return &Scheduler{
-		Store: st, Box: box, Resolver: res, Rec: rec, Settings: settings, YtdlpPath: ytdlp, Logf: logf,
-		next: map[int64]time.Time{}, fails: map[int64]int{}, notLiveSince: map[int64]time.Time{},
+		Store: st, Cred: cp, Resolver: res, Rec: rec, Settings: settings, YtdlpPath: ytdlp, Logf: logf,
+		next: map[int64]time.Time{}, fails: map[int64]int{}, notLiveSince: map[int64]time.Time{}, live: map[int64]liveEntry{},
 	}
 }
 
@@ -89,8 +101,18 @@ func (s *Scheduler) schedule(roomID int64, settings model.Settings) {
 	s.mu.Unlock()
 }
 
+func (s *Scheduler) Live(roomID int64) LiveState {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	e, ok := s.live[roomID]
+	return LiveState{Live: e.live, At: e.at, Known: ok}
+}
+
 func (s *Scheduler) check(r model.Room, settings model.Settings) {
 	res := s.resolveFor(r.Platform, r.URL)
+	s.mu.Lock()
+	s.live[r.ID] = liveEntry{live: res.Live, at: time.Now()}
+	s.mu.Unlock()
 	if r.AnchorName != "" && res.Anchor != "" && res.Anchor != r.AnchorName {
 		rr := r
 		rr.AnchorName = res.Anchor
@@ -163,25 +185,9 @@ func (s *Scheduler) check(r model.Room, settings model.Settings) {
 func (s *Scheduler) resolveFor(platformID, pageURL string) *resolve.Result {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
-	var cookie, proxy string
-	if ck, _, _, err := s.Store.PlatformSecrets(platformID); err == nil {
-		if v, e := s.Box.Open(ck); e == nil {
-			cookie = v
-		}
-	}
-	states, _ := s.Store.Platforms()
-	for _, st := range states {
-		if st.ID == platformID && st.UseProxy {
-			if blob, e := s.Store.Proxy(); e == nil {
-				if v, e2 := s.Box.Open(blob); e2 == nil {
-					proxy = v
-				}
-			}
-		}
-	}
 	r := *s.Resolver
 	if p := s.YtdlpPath(); p != "" {
 		r.Ytdlp = p
 	}
-	return r.Resolve(ctx, platformID, pageURL, cookie, proxy)
+	return s.Cred.CachedResolve(ctx, &r, platformID, pageURL)
 }

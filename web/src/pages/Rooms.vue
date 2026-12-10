@@ -1,5 +1,5 @@
 <script setup>
-import { ref, computed, inject } from 'vue'
+import { ref, computed, inject, onMounted, onUnmounted } from 'vue'
 import { post, put, del } from '../api'
 import { state, loadRooms } from '../store'
 
@@ -136,6 +136,12 @@ function platformName(id) {
   const p = platforms.value.find((x) => x.id === id)
   return p ? p.name : id
 }
+
+let timer = 0
+onMounted(() => {
+  timer = setInterval(loadRooms, 3000)
+})
+onUnmounted(() => clearInterval(timer))
 </script>
 
 <template>
@@ -162,11 +168,14 @@ function platformName(id) {
             <td>{{ r.mode === 'remote' ? '远程 VPS' : 'NAS 本地' }}</td>
             <td>{{ r.priority }}</td>
             <td>
-              <span class="tag" :class="r.recording ? 'ok' : ''">{{ r.recording ? '录制中' : (r.enabled ? '已启用' : '已停用') }}</span>
+              <span class="tag" :class="r.recording ? 'ok' : (r.live ? 'warn' : '')">
+                {{ r.starting ? '启动中' : (r.recording ? '录制中' : (r.enabled ? (r.live ? '开播' : '未开播') : '已停用')) }}
+              </span>
+              <span v-if="r.start_error" class="tag bad" :title="r.start_error">（{{ r.start_error }}）</span>
             </td>
             <td>
               <button v-if="r.recording" class="btn small" @click="stop(r)">停止录制</button>
-              <button v-else class="btn small" @click="start(r)">开始录制</button>
+              <button v-else class="btn small" :disabled="r.starting" @click="start(r)">{{ r.starting ? '启动中…' : '开始录制' }}</button>
               <button class="btn small" @click="check(r)">检查</button>
               <button class="btn small" @click="openEdit(r)">编辑</button>
               <button class="btn small" @click="toggle(r)">{{ r.enabled ? '停用' : '启用' }}</button>

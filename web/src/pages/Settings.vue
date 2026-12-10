@@ -125,6 +125,21 @@ function sourceLabel(s) {
   return s || '—'
 }
 
+const proxyTest = ref(null)
+const proxyTesting = ref(false)
+
+async function testProxy() {
+  proxyTesting.value = true
+  proxyTest.value = null
+  try {
+    proxyTest.value = await post('api/proxy/test', { url: proxyInput.value.trim() })
+  } catch (e) {
+    proxyTest.value = { ok: false, error: e.message }
+  } finally {
+    proxyTesting.value = false
+  }
+}
+
 const platDialog = ref(false)
 const diagDialog = ref(false)
 const diagText = ref('')
@@ -321,6 +336,11 @@ onMounted(() => {
                 :placeholder="state.hasProxy ? '已设置，留空表示不修改' : 'socks5h://用户:密码@主机:端口'"
               />
               <button v-if="state.hasProxy" class="btn small" @click="save">清除</button>
+            </div>
+            <button class="btn small" :disabled="proxyTesting" @click="testProxy">{{ proxyTesting ? '测试中…' : '测试' }}</button>
+            <div v-if="proxyTest" class="hint" :class="proxyTest.ok ? 'ok' : 'bad'" style="margin-top: 6px">
+              <template v-if="proxyTest.ok">代理可用 · 出口 IP {{ proxyTest.exit_ip }} · 延迟 {{ proxyTest.http_ms }} ms</template>
+              <template v-else>{{ proxyTest.error }}</template>
             </div>
             <div class="hint">哪些平台走代理，在“账号”里按平台设置</div>
           </div>

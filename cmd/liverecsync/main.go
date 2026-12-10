@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"liverecsync/internal/api"
+	"liverecsync/internal/cred"
 	"liverecsync/internal/deps"
 	"liverecsync/internal/media"
 	"liverecsync/internal/model"
@@ -109,6 +110,7 @@ func main() {
 		log.Printf("ffmpeg not found; recording disabled until a binary is available")
 	}
 	recMgr := recorder.New(st, tools, storageDir, log.Printf)
+	credentials := cred.New(st, box)
 
 	resolver := &resolve.Resolver{Ytdlp: findYtdlp(e), TempDir: e.pkgTmp}
 	depsMgr := deps.New(filepath.Join(dataDir, "bin"))
@@ -159,11 +161,12 @@ func main() {
 		Deps:     depsMgr,
 		Rec:      recMgr,
 		Tools:    tools,
+		Cred:     credentials,
 		Started:  started,
 	}
 
 	schedCtx, schedCancel := context.WithCancel(context.Background())
-	scheduler := sched.New(st, box, resolver, recMgr,
+	scheduler := sched.New(st, credentials, resolver, recMgr,
 		func() model.Settings { v, _ := st.Settings(); return v },
 		func() string {
 			if p := depsMgr.Path(); p != "" {
@@ -172,6 +175,7 @@ func main() {
 			return findYtdlp(e)
 		}, log.Printf)
 	go scheduler.Run(schedCtx)
+	apiSrv.Sched = scheduler
 
 	mux := apiSrv.Routes()
 	mux.HandleFunc("/", staticHandler(e))
