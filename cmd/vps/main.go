@@ -189,6 +189,19 @@ func normal(cfg *Config, path string) error {
 
 	a := &agent{cfg: cfg, cl: cl, conn: conn, tasks: map[int64]*task{}, done: make(chan error, 1)}
 	go a.readLoop()
+	// 断联重连后把仍在录制的任务重新上报给 NAS
+	go func() {
+		time.Sleep(500 * time.Millisecond)
+		a.mu.Lock()
+		ids := make([]int64, 0, len(a.tasks))
+		for id := range a.tasks {
+			ids = append(ids, id)
+		}
+		a.mu.Unlock()
+		for _, id := range ids {
+			a.state(id, "recording", "断联重连")
+		}
+	}()
 
 	col := &sysstat.Collector{}
 	ticker := time.NewTicker(10 * time.Second)

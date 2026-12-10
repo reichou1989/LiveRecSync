@@ -570,3 +570,25 @@ func (s *Store) DeleteSlice(id int64) error {
 	_, err := s.db.Exec(`DELETE FROM slices WHERE id=?`, id)
 	return err
 }
+
+func (s *Store) SessionByID(id int64) (*model.Session, error) {
+	var v model.Session
+	err := s.db.QueryRow(`SELECT id, room_id, platform, anchor_name, started_at, ended_at, mode, state, bytes, note
+		FROM sessions WHERE id=?`, id).
+		Scan(&v.ID, &v.RoomID, &v.Platform, &v.AnchorName, &v.StartedAt, &v.EndedAt, &v.Mode, &v.State, &v.Bytes, &v.Note)
+	if err != nil {
+		return nil, err
+	}
+	return &v, nil
+}
+
+func (s *Store) OpenRemoteSession(roomID int64) (*model.Session, error) {
+	var v model.Session
+	err := s.db.QueryRow(`SELECT id, room_id, platform, anchor_name, started_at, ended_at, mode, state, bytes, note
+		FROM sessions WHERE room_id=? AND mode='remote' AND state='recording' ORDER BY id DESC LIMIT 1`, roomID).
+		Scan(&v.ID, &v.RoomID, &v.Platform, &v.AnchorName, &v.StartedAt, &v.EndedAt, &v.Mode, &v.State, &v.Bytes, &v.Note)
+	if err != nil {
+		return nil, err
+	}
+	return &v, nil
+}

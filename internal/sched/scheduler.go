@@ -34,6 +34,7 @@ type Scheduler struct {
 	notLiveSince map[int64]time.Time
 	live         map[int64]liveEntry
 	remote       map[int64]assignment
+	resumeGrace  map[int64]time.Time
 }
 
 type assignment struct {
@@ -72,7 +73,7 @@ func New(st *store.Store, cp *cred.Provider, res *resolve.Resolver, rec *recorde
 	return &Scheduler{
 		Store: st, Cred: cp, Resolver: res, Rec: rec, Link: link, Settings: settings, YtdlpPath: ytdlp, Logf: logf,
 		next: map[int64]time.Time{}, fails: map[int64]int{}, notLiveSince: map[int64]time.Time{}, live: map[int64]liveEntry{},
-		remote: map[int64]assignment{},
+		remote: map[int64]assignment{}, resumeGrace: map[int64]time.Time{},
 	}
 }
 
@@ -259,6 +260,24 @@ func (s *Scheduler) checkRemote(r model.Room, res *resolve.Result, settings mode
 
 	if !res.Live || res.Error != "" {
 		return
+	}
+	// NAS 重启后，若存在未关闭的远程会话，先等主机重新上报任务（90 秒）
+	if sess, err := s.Store.OpenRemoteSession(r.ID); err == nil && sess != nil {
+		s.mu.Lock()
+		since, ok := s.resumeGrace[r.ID]
+		if !ok {
+			since = time.Now()
+			s.resumeGrace[r.ID] = since
+		}
+		s.mu.Unlock()
+		if time.Since(since) < 90*time.Second {
+			return
+		}
+		s.Link.CloseSession(sess.ID, "断联后未能恢复任务")
+		s.mu.Lock()
+		delete(s.resumeGrace, r.ID)
+		s.mu.Unlock()
+		s.Store.LogEvent("warn", "vps", "远程任务未能恢复，已关闭会话", r.ID)
 	}
 	vpsID, ok := s.pickVPS()
 	if !ok {
@@ -459,4 +478,26 @@ func (s *Scheduler) tryReplace(r model.Room, res *resolve.Result) bool {
 	s.stopRemote(room.ID, victim.a, "被更高优先级任务替换，改由 NAS 录制")
 	s.Store.LogEvent("info", "vps", "房间被替换，NAS 接管录制", room.ID)
 	return true
+}
+
+// OnTaskResumed re-attaches a task that was already running on the host (for
+// example after the NAS restarted and lost its in-memory assignments).
+func (s *Scheduler) OnTaskResumed(vpsID, taskID int64) {
+	sess, err := s.Store.SessionByID(taskID)
+	if err != nil || sess == nil || sess.State != "recording" || sess.Mode != "remote" || sess.RoomID == 0 {
+		return
+	}
+	if _, err := s.Store.Room(sess.RoomID); err != nil {
+		return
+	}
+	s.mu.Lock()
+	if _, ok := s.remote[sess.RoomID]; !ok {
+		s.remote[sess.RoomID] = assignment{
+			vpsID: vpsID, taskID: taskID, roomID: sess.RoomID,
+			anchor: sess.AnchorName, platform: sess.Platform, started: time.Unix(sess.StartedAt, 0),
+		}
+	}
+	delete(s.resumeGrace, sess.RoomID)
+	s.mu.Unlock()
+	s.Store.LogEvent("info", "vps", "断联恢复：重新接管远程任务", sess.RoomID)
 }

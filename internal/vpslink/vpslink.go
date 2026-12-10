@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -26,15 +27,17 @@ import (
 )
 
 type Link struct {
-	Store    *store.Store
-	Cred     *cred.Provider
-	Resolver *resolve.Resolver
-	Ytdlp    func() string
-	Storage  string
-	Settings func() model.Settings
-	FFmpeg   string
-	Logf     func(string, ...any)
-	OnTaskFailed func(sessionID int64)
+	Store         *store.Store
+	Cred          *cred.Provider
+	Resolver      *resolve.Resolver
+	Ytdlp         func() string
+	Storage       string
+	Settings      func() model.Settings
+	FFmpeg        string
+	FFprobe       string
+	Logf          func(string, ...any)
+	OnTaskFailed  func(sessionID int64)
+	OnTaskResumed func(vpsID, taskID int64)
 
 	mu    sync.Mutex
 	conns map[int64]net.Conn
@@ -144,6 +147,9 @@ func (l *Link) OnFrame(vpsID int64, c net.Conn, typ byte, payload []byte) {
 			l.Store.LogEvent("info", "vps", "任务状态："+st.State+" "+st.Detail, 0)
 			if st.State == "failed" && l.OnTaskFailed != nil {
 				l.OnTaskFailed(st.TaskID)
+			}
+			if st.State == "recording" && l.OnTaskResumed != nil {
+				l.OnTaskResumed(vpsID, st.TaskID)
 			}
 		}
 	}
@@ -344,4 +350,75 @@ func (l *Link) CloseSession(sessionID int64, note string) {
 		}
 	}
 	_ = l.Store.CloseSession(sessionID, 0, note)
+}
+
+// RecoverAssemblies turns leftover assembly files (from a NAS restart) into
+// MP4 files so the recorded part is not lost.
+func (l *Link) RecoverAssemblies() {
+	dir := filepath.Join(l.Storage, "LiveTemp", "asm")
+	ents, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, e := range ents {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".ts") {
+			continue
+		}
+		idStr := strings.TrimSuffix(e.Name(), ".ts")
+		sessionID, err := strconv.ParseInt(idStr, 10, 64)
+		if err != nil {
+			continue
+		}
+		path := filepath.Join(dir, e.Name())
+		dur := probeDuration(l.FFprobe, path)
+		if dur < 10 {
+			continue
+		}
+		sess, err := l.Store.SessionByID(sessionID)
+		if err != nil {
+			continue
+		}
+		roomKey := "unknown"
+		if sess.RoomID > 0 {
+			if room, err := l.Store.Room(sess.RoomID); err == nil {
+				roomKey = room.RoomID
+			}
+		}
+		start := time.Unix(sess.StartedAt, 0)
+		end := start.Add(time.Duration(dur * float64(time.Second)))
+		base := clean(fmt.Sprintf("%s-%s", sess.AnchorName, roomKey))
+		outDir := filepath.Join(l.Storage, "LiveVod", clean(platform.Name(sess.Platform)), base, start.Format("2006-01-02"))
+		_ = os.MkdirAll(outDir, 0o755)
+		out := filepath.Join(outDir, fmt.Sprintf("%s_%s_%s_%s.mp4", base, start.Format("2006-01-02"),
+			start.Format("15.04"), end.Format("15.04")))
+		tmp := out + ".part.mp4"
+		args := []string{"-hide_banner", "-nostdin", "-loglevel", "error", "-i", path, "-c", "copy", "-movflags", "+faststart", "-y", tmp}
+		if err := exec.Command(l.FFmpeg, args...).Run(); err != nil {
+			l.Logf("recover assembly %s: %v", path, err)
+			continue
+		}
+		if err := os.Rename(tmp, out); err != nil {
+			continue
+		}
+		if fi, err := os.Stat(out); err == nil {
+			_, _ = l.Store.AddFile(sessionID, out, start.Unix(), end.Unix(), fi.Size(), int(dur), "remote")
+			_ = os.Remove(path)
+			l.Logf("recovered %s (%.0fs)", out, dur)
+		}
+	}
+}
+
+func probeDuration(ffprobe, path string) float64 {
+	if ffprobe == "" {
+		return 0
+	}
+	out, err := exec.Command(ffprobe, "-v", "error", "-show_entries", "format=duration", "-of", "default=nw=1:nk=1", path).Output()
+	if err != nil {
+		return 0
+	}
+	v, err := strconv.ParseFloat(strings.TrimSpace(string(out)), 64)
+	if err != nil {
+		return 0
+	}
+	return v
 }

@@ -117,6 +117,7 @@ func main() {
 		}
 		return findYtdlp(e)
 	}, storageDir, func() model.Settings { v, _ := st.Settings(); return v }, tools.FFmpeg, log.Printf)
+	link.FFprobe = tools.FFprobe
 
 	var udpConn net.PacketConn
 	var tun *tunnel.Server
@@ -219,6 +220,8 @@ func main() {
 	go scheduler.Run(schedCtx)
 	apiSrv.Sched = scheduler
 	link.OnTaskFailed = scheduler.OnTaskFailed
+	link.RecoverAssemblies()
+	link.OnTaskResumed = scheduler.OnTaskResumed
 	if tun != nil {
 		scheduler.TunnelStats = func(id int64) (int64, int64, bool) {
 			st, ok := tun.Stats(id)
