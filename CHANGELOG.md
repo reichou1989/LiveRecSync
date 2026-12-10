@@ -2,6 +2,11 @@
 
 每次发版都会在 `归档/<版本>/` 保存安装包和构建信息（版本、架构、时间、大小、SHA-256）。
 
+## 0.0.14（2026-12-11，未签名）
+- 目录授权完全对齐"飞牛录播"（liverecorder）：`pickSharedFile` + sidebarGroup(myFiles/otherShare/external/favorites) + creatable，失败再退回 `pickUserFile`
+- 权限声明改为 sharedAccess + userAcl + path
+- manifest 增加 install_dep_apps=nodejs_v22 与 distributor（与两个参考应用一致）
+
 ## 0.0.13（2026-12-11，诊断版，未签名）
 - 新增应用元数据对比诊断：读取 /vol1/@appmeta 下本应用与参考应用 autofilemover 的文件、已安装的 resource/manifest
 - 补齐空的 wizard 文件（与参考应用结构一致）

@@ -63,22 +63,52 @@ async function save() {
   }
 }
 
+function pickPaths(result) {
+  if (!result) return []
+  const data = result.data !== undefined ? result.data : result.path
+  if (typeof data === 'string') return data ? [data] : []
+  if (Array.isArray(data)) return data.filter((x) => typeof x === 'string' && x)
+  if (data && typeof data === 'object') {
+    if (typeof data.path === 'string' && data.path) return [data.path]
+    if (Array.isArray(data.paths)) return data.paths.filter((x) => typeof x === 'string' && x)
+  }
+  return []
+}
+
 async function pickStorage() {
   if (!sdk || sdk.isStandaloneWeb) {
     notify('目录选择需要在飞牛应用窗口中使用')
     return
   }
+  const sidebarGroup = ['myFiles', 'otherShare', 'external', 'favorites']
+  let res = null
   try {
-    const res = await sdk.pickUserFile({ directory: true, title: '选择录像存储目录' })
-    if (res && res.code === 0 && res.data && res.data.length) {
-      form.value.storage_dir = res.data[0]
-      await save()
-      notify('已授权并保存：' + res.data[0])
-    } else if (res && res.code !== 0) {
-      notify((res.msg || '未完成授权') + '（错误码 ' + res.code + '）')
-    }
+    res = await sdk.pickSharedFile({
+      title: '选择录像存储目录',
+      okText: '确认授权',
+      sidebarGroup,
+      creatable: true
+    })
   } catch (e) {
-    notify('目录授权失败：' + (e && e.message ? e.message : e))
+    res = null
+  }
+  let picked = pickPaths(res)
+  if (!picked.length) {
+    try {
+      const r2 = await sdk.pickUserFile({ directory: true, title: '选择录像存储目录' })
+      picked = pickPaths(r2)
+      if (picked.length) res = r2
+      else if (r2 && r2.code !== 0) res = r2
+    } catch (e) {
+      /* keep the shared result */
+    }
+  }
+  if (picked.length) {
+    form.value.storage_dir = picked[0]
+    await save()
+    notify('已授权并保存：' + picked[0])
+  } else if (res && res.code !== 0) {
+    notify((res.msg || '未完成授权') + '（错误码 ' + res.code + '）')
   }
 }
 
