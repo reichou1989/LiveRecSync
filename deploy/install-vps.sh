@@ -26,6 +26,16 @@ case "$ARCH" in
   *) echo "不支持的架构：$ARCH"; exit 1 ;;
 esac
 
+if ! command -v ffmpeg >/dev/null 2>&1; then
+  echo "==> 安装 ffmpeg"
+  if command -v apt-get >/dev/null 2>&1; then
+    DEBIAN_FRONTEND=noninteractive apt-get update -y >/dev/null 2>&1 || true
+    DEBIAN_FRONTEND=noninteractive apt-get install -y ffmpeg >/dev/null 2>&1 || echo "ffmpeg 安装失败，请手动安装后执行 systemctl restart liverecsync-vps"
+  else
+    echo "未找到 apt-get，请手动安装 ffmpeg 后执行 systemctl restart liverecsync-vps"
+  fi
+fi
+
 BASE="https://github.com/reichou1989/LiveRecSync/releases/latest/download"
 TARBALL="liverecsync-vps_linux_${GOARCH}.tar.gz"
 TMP="$(mktemp -d)"

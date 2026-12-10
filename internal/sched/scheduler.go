@@ -9,9 +9,11 @@ import (
 
 	"liverecsync/internal/cred"
 	"liverecsync/internal/model"
+	"liverecsync/internal/protocol"
 	"liverecsync/internal/recorder"
 	"liverecsync/internal/resolve"
 	"liverecsync/internal/store"
+	"liverecsync/internal/vpslink"
 )
 
 type Scheduler struct {
@@ -19,6 +21,7 @@ type Scheduler struct {
 	Cred      *cred.Provider
 	Resolver  *resolve.Resolver
 	Rec       *recorder.Manager
+	Link      *vpslink.Link
 	Settings  func() model.Settings
 	YtdlpPath func() string
 	Logf      func(string, ...any)
@@ -28,6 +31,12 @@ type Scheduler struct {
 	fails        map[int64]int
 	notLiveSince map[int64]time.Time
 	live         map[int64]liveEntry
+	remote       map[int64]assignment
+}
+
+type assignment struct {
+	vpsID   int64
+	taskID  int64
 }
 
 type liveEntry struct {
@@ -41,13 +50,14 @@ type LiveState struct {
 	Known bool
 }
 
-func New(st *store.Store, cp *cred.Provider, res *resolve.Resolver, rec *recorder.Manager, settings func() model.Settings, ytdlp func() string, logf func(string, ...any)) *Scheduler {
+func New(st *store.Store, cp *cred.Provider, res *resolve.Resolver, rec *recorder.Manager, link *vpslink.Link, settings func() model.Settings, ytdlp func() string, logf func(string, ...any)) *Scheduler {
 	if logf == nil {
 		logf = func(string, ...any) {}
 	}
 	return &Scheduler{
-		Store: st, Cred: cp, Resolver: res, Rec: rec, Settings: settings, YtdlpPath: ytdlp, Logf: logf,
+		Store: st, Cred: cp, Resolver: res, Rec: rec, Link: link, Settings: settings, YtdlpPath: ytdlp, Logf: logf,
 		next: map[int64]time.Time{}, fails: map[int64]int{}, notLiveSince: map[int64]time.Time{}, live: map[int64]liveEntry{},
+		remote: map[int64]assignment{},
 	}
 }
 
@@ -119,6 +129,10 @@ func (s *Scheduler) check(r model.Room, settings model.Settings) {
 		_ = s.Store.UpdateRoom(rr)
 	}
 
+	if r.Mode == "remote" {
+		s.checkRemote(r, res, settings)
+		return
+	}
 	recording := s.Rec.IsRecording(r.ID)
 	if recording {
 		if res.Live {
@@ -190,4 +204,102 @@ func (s *Scheduler) resolveFor(platformID, pageURL string) *resolve.Result {
 		r.Ytdlp = p
 	}
 	return s.Cred.CachedResolve(ctx, &r, platformID, pageURL)
+}
+
+// ---------- remote rooms ----------
+
+func (s *Scheduler) checkRemote(r model.Room, res *resolve.Result, settings model.Settings) {
+	s.mu.Lock()
+	a, assigned := s.remote[r.ID]
+	s.mu.Unlock()
+
+	if assigned {
+		if !s.Link.IsOnline(a.vpsID) {
+			s.stopRemote(r.ID, a, "VPS 离线")
+			return
+		}
+		if res.Live {
+			s.mu.Lock()
+			delete(s.notLiveSince, r.ID)
+			s.mu.Unlock()
+			return
+		}
+		s.mu.Lock()
+		since, ok := s.notLiveSince[r.ID]
+		if !ok {
+			since = time.Now()
+			s.notLiveSince[r.ID] = since
+		}
+		s.mu.Unlock()
+		gap := settings.GapMinutes
+		if gap < 1 {
+			gap = 10
+		}
+		if time.Since(since) > time.Duration(gap)*time.Minute {
+			s.stopRemote(r.ID, a, "直播间已结束")
+		}
+		return
+	}
+
+	if !res.Live || res.Error != "" {
+		return
+	}
+	vps := s.Link.Online()
+	if len(vps) == 0 {
+		return
+	}
+	ua := ""
+	if v, ok := res.Headers["User-Agent"]; ok {
+		ua = v
+	}
+	sessionID, err := s.Store.AddSession(r.ID, r.Platform, r.AnchorName, "remote")
+	if err != nil {
+		s.Logf("remote session: %v", err)
+		return
+	}
+	task := protocol.TaskAssign{
+		TaskID: sessionID, SessionID: sessionID, RoomKey: r.RoomID, Platform: r.Platform,
+		AnchorName: r.AnchorName, URL: r.URL, Headers: res.Headers, UA: ua, SliceSeconds: 60,
+	}
+	s.Link.RegisterTask(task)
+	send := task
+	send.URL = res.StreamURL
+	if err := s.Link.Send(vps[0], protocol.TypeTaskAssign, send); err != nil {
+		s.Link.UnregisterTask(task.TaskID)
+		_ = s.Store.CloseSession(sessionID, 0, "派发失败："+err.Error())
+		s.Logf("assign room %d: %v", r.ID, err)
+		return
+	}
+	s.mu.Lock()
+	s.remote[r.ID] = assignment{vpsID: vps[0], taskID: sessionID}
+	s.mu.Unlock()
+	s.Store.LogEvent("info", "vps", "已派发到 VPS", r.ID)
+}
+
+func (s *Scheduler) stopRemote(roomID int64, a assignment, reason string) {
+	_ = s.Link.Send(a.vpsID, protocol.TypeTaskStop, protocol.TaskStop{TaskID: a.taskID, Reason: reason})
+	s.Link.UnregisterTask(a.taskID)
+	s.Link.CloseSession(a.taskID, reason)
+	s.mu.Lock()
+	delete(s.remote, roomID)
+	delete(s.notLiveSince, roomID)
+	s.mu.Unlock()
+	s.Store.LogEvent("info", "vps", "停止远程录制："+reason, roomID)
+}
+
+// OnTaskFailed is called by the link when the agent reports a failed task.
+func (s *Scheduler) OnTaskFailed(taskID int64) {
+	s.mu.Lock()
+	var roomID int64
+	var a assignment
+	for rid, as := range s.remote {
+		if as.taskID == taskID {
+			roomID, a = rid, as
+			break
+		}
+	}
+	s.mu.Unlock()
+	if roomID != 0 {
+		s.stopRemote(roomID, a, "VPS 任务失败")
+	}
 }

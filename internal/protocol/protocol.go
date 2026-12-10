@@ -88,3 +88,92 @@ func Read(r io.Reader) (byte, []byte, error) {
 	}
 	return hdr[4], body, nil
 }
+
+const (
+	TypeTaskAssign byte = 10
+	TypeTaskStop   byte = 11
+	TypeTaskState  byte = 12
+	TypeURLRequest byte = 13
+	TypeURLReply   byte = 14
+	TypeSliceBegin byte = 20
+	TypeSliceChunk byte = 21
+	TypeSliceEnd   byte = 22
+	TypeSliceAck   byte = 23
+)
+
+type TaskAssign struct {
+	TaskID       int64             `json:"task_id"`
+	SessionID    int64             `json:"session_id"`
+	RoomKey      string            `json:"room_key"`
+	Platform     string            `json:"platform"`
+	AnchorName   string            `json:"anchor_name"`
+	URL          string            `json:"url"`
+	Headers      map[string]string `json:"headers"`
+	UA           string            `json:"ua"`
+	SliceSeconds int               `json:"slice_seconds"`
+}
+
+type TaskStop struct {
+	TaskID int64  `json:"task_id"`
+	Reason string `json:"reason"`
+}
+
+type TaskState struct {
+	TaskID int64  `json:"task_id"`
+	State  string `json:"state"`
+	Detail string `json:"detail"`
+}
+
+type URLRequest struct {
+	TaskID int64 `json:"task_id"`
+}
+
+type URLReply struct {
+	TaskID  int64             `json:"task_id"`
+	URL     string            `json:"url"`
+	Headers map[string]string `json:"headers"`
+	UA      string            `json:"ua"`
+	Error   string            `json:"error,omitempty"`
+}
+
+type SliceBegin struct {
+	SliceID    string  `json:"slice_id"`
+	VPSID      int64   `json:"vps_id"`
+	SessionID  int64   `json:"session_id"`
+	TaskID     int64   `json:"task_id"`
+	Seq        int     `json:"seq"`
+	Size       int64   `json:"size"`
+	SHA256     string  `json:"sha256"`
+	Duration   float64 `json:"duration"`
+	FirstPTS   float64 `json:"first_pts"`
+	LastPTS    float64 `json:"last_pts"`
+	Offset     int64   `json:"offset"`
+	RoomKey    string  `json:"room_key"`
+	Platform   string  `json:"platform"`
+	AnchorName string  `json:"anchor_name"`
+}
+
+type SliceEnd struct {
+	SliceID string `json:"slice_id"`
+	SHA256  string `json:"sha256"`
+}
+
+type SliceAck struct {
+	SliceID string `json:"slice_id"`
+	OK      bool   `json:"ok"`
+	Offset  int64  `json:"offset"`
+	Error   string `json:"error,omitempty"`
+}
+
+// WriteRaw sends a frame with a raw byte payload (used for slice chunks).
+func WriteRaw(w io.Writer, typ byte, payload []byte) error {
+	if len(payload) > maxFrame {
+		return fmt.Errorf("消息过大")
+	}
+	buf := make([]byte, 5+len(payload))
+	binary.BigEndian.PutUint32(buf[:4], uint32(len(payload)))
+	buf[4] = typ
+	copy(buf[5:], payload)
+	_, err := w.Write(buf)
+	return err
+}

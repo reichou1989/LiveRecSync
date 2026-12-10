@@ -26,11 +26,12 @@ import (
 	"liverecsync/internal/media"
 	"liverecsync/internal/model"
 	"liverecsync/internal/recorder"
-	"liverecsync/internal/sched"
 	"liverecsync/internal/resolve"
+	"liverecsync/internal/sched"
 	"liverecsync/internal/secret"
 	"liverecsync/internal/store"
 	"liverecsync/internal/tunnel"
+	"liverecsync/internal/vpslink"
 	"liverecsync/web"
 )
 
@@ -91,6 +92,32 @@ func main() {
 		udpPort = 50506
 	}
 
+	storageDir, storageSource := pickStorage(settings, e)
+	log.Printf("storage: %s (%s)", storageDir, storageSource)
+
+	tools := media.Detect()
+	if tools.Available() {
+		log.Printf("ffmpeg: %s", tools.FFmpeg)
+	} else {
+		log.Printf("ffmpeg not found; recording disabled until a binary is available")
+	}
+	recMgr := recorder.New(st, tools, storageDir, log.Printf)
+	credentials := cred.New(st, box)
+	resolver := &resolve.Resolver{Ytdlp: findYtdlp(e), TempDir: e.pkgTmp}
+	depsMgr := deps.New(filepath.Join(dataDir, "bin"))
+	if st := depsMgr.State(); st.Installed {
+		log.Printf("yt-dlp (managed): %s", st.Version)
+	} else {
+		log.Printf("yt-dlp not installed; download it from the settings page")
+	}
+
+	link := vpslink.New(st, credentials, resolver, func() string {
+		if p := depsMgr.Path(); p != "" {
+			return p
+		}
+		return findYtdlp(e)
+	}, storageDir, func() model.Settings { v, _ := st.Settings(); return v }, tools.FFmpeg, log.Printf)
+
 	var udpConn net.PacketConn
 	var tun *tunnel.Server
 	var udpOK bool
@@ -109,6 +136,10 @@ func main() {
 			Box:         box,
 			Settings:    func() model.Settings { v, _ := st.Settings(); return v },
 			Logf:        log.Printf,
+			OnReady:     link.OnReady,
+			OnClose:     link.OnClose,
+			OnFrame:     link.OnFrame,
+			OnData:      link.OnData,
 		})
 		if err := tun.Start(); err != nil {
 			udpErr = err.Error()
@@ -128,25 +159,6 @@ func main() {
 		}
 	}
 
-	storageDir, storageSource := pickStorage(settings, e)
-	log.Printf("storage: %s (%s)", storageDir, storageSource)
-
-	tools := media.Detect()
-	if tools.Available() {
-		log.Printf("ffmpeg: %s", tools.FFmpeg)
-	} else {
-		log.Printf("ffmpeg not found; recording disabled until a binary is available")
-	}
-	recMgr := recorder.New(st, tools, storageDir, log.Printf)
-	credentials := cred.New(st, box)
-
-	resolver := &resolve.Resolver{Ytdlp: findYtdlp(e), TempDir: e.pkgTmp}
-	depsMgr := deps.New(filepath.Join(dataDir, "bin"))
-	if st := depsMgr.State(); st.Installed {
-		log.Printf("yt-dlp (managed): %s", st.Version)
-	} else {
-		log.Printf("yt-dlp not installed; download it from the settings page")
-	}
 	go func() {
 		// Background update check; failures are silent (offline NAS etc).
 		time.Sleep(5 * time.Second)
@@ -191,11 +203,12 @@ func main() {
 		Tools:    tools,
 		Cred:     credentials,
 		Tunnel:   tun,
+		Link:     link,
 		Started:  started,
 	}
 
 	schedCtx, schedCancel := context.WithCancel(context.Background())
-	scheduler := sched.New(st, credentials, resolver, recMgr,
+	scheduler := sched.New(st, credentials, resolver, recMgr, link,
 		func() model.Settings { v, _ := st.Settings(); return v },
 		func() string {
 			if p := depsMgr.Path(); p != "" {
@@ -205,6 +218,7 @@ func main() {
 		}, log.Printf)
 	go scheduler.Run(schedCtx)
 	apiSrv.Sched = scheduler
+	link.OnTaskFailed = scheduler.OnTaskFailed
 
 	mux := apiSrv.Routes()
 	mux.HandleFunc("/", staticHandler(e))

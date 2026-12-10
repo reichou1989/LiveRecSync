@@ -42,6 +42,10 @@ type Config struct {
 	Box         *secret.Box
 	Settings    func() model.Settings
 	Logf        func(string, ...any)
+	OnReady     func(vpsID int64, c net.Conn)
+	OnClose     func(vpsID int64)
+	OnFrame     func(vpsID int64, c net.Conn, typ byte, payload []byte)
+	OnData      func(c net.Conn, typ byte, payload []byte)
 }
 
 type Stats struct {
@@ -207,20 +211,32 @@ func (s *Server) acceptControl(ln net.Listener) {
 		if err != nil {
 			return
 		}
-		go s.handleControl(c)
+		go s.routeConn(c)
 	}
 }
 
-func (s *Server) handleControl(c net.Conn) {
-	defer c.Close()
-	_ = c.SetDeadline(time.Now().Add(30 * time.Second))
-
+func (s *Server) routeConn(c net.Conn) {
+	_ = c.SetReadDeadline(time.Now().Add(30 * time.Second))
 	typ, payload, err := protocol.Read(c)
-	if err != nil || typ != protocol.TypeHello {
+	if err != nil {
+		_ = c.Close()
 		return
 	}
+	if typ == protocol.TypeHello {
+		s.handleControl(c, payload)
+		return
+	}
+	if s.cfg.OnData != nil {
+		s.cfg.OnData(c, typ, payload)
+		return
+	}
+	_ = c.Close()
+}
+
+func (s *Server) handleControl(c net.Conn, helloPayload []byte) {
+	defer c.Close()
 	var hello protocol.Hello
-	if err := json.Unmarshal(payload, &hello); err != nil {
+	if err := json.Unmarshal(helloPayload, &hello); err != nil {
 		return
 	}
 	vpsID, name, password, err := s.verifyHello(hello)
@@ -259,6 +275,14 @@ func (s *Server) handleControl(c net.Conn) {
 		s.cfg.Store.MarkVPSBootstrap(vpsID)
 	}
 	s.cfg.Logf("vps %d connected (%s/%s)", vpsID, hello.Version, hello.Arch)
+	if s.cfg.OnReady != nil {
+		s.cfg.OnReady(vpsID, c)
+	}
+	defer func() {
+		if s.cfg.OnClose != nil {
+			s.cfg.OnClose(vpsID)
+		}
+	}()
 
 	_ = c.SetDeadline(time.Time{})
 	for {
@@ -277,6 +301,10 @@ func (s *Server) handleControl(c net.Conn) {
 				s.mu.Unlock()
 				s.cfg.Store.TouchVPS(vpsID, "online", "", "", "")
 				_ = protocol.Write(c, protocol.TypeHBAck, protocol.Ack{TS: time.Now().Unix()})
+			}
+		default:
+			if s.cfg.OnFrame != nil {
+				s.cfg.OnFrame(vpsID, c, typ, payload)
 			}
 		}
 	}

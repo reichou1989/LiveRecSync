@@ -3,19 +3,24 @@
 package main
 
 import (
+	"crypto/rand"
 	"crypto/sha256"
 	"crypto/x509"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/apernet/hysteria/core/v2/client"
@@ -182,31 +187,24 @@ func normal(cfg *Config, path string) error {
 	markRegistered(path)
 	log.Printf("已连接 NAS（VPS #%d %s）", w.VPSID, w.Name)
 
-	errCh := make(chan error, 1)
-	go func() {
-		for {
-			if _, _, err := protocol.Read(conn); err != nil {
-				errCh <- err
-				return
-			}
-		}
-	}()
+	a := &agent{cfg: cfg, cl: cl, conn: conn, tasks: map[int64]*task{}, done: make(chan error, 1)}
+	go a.readLoop()
 
 	col := &sysstat.Collector{}
 	ticker := time.NewTicker(10 * time.Second)
 	defer ticker.Stop()
 	for {
 		select {
-		case err := <-errCh:
+		case err := <-a.done:
 			return fmt.Errorf("控制通道断开：%v", err)
 		case <-ticker.C:
 			s := col.Sample()
 			hb := protocol.Heartbeat{
 				TS: time.Now().Unix(), CPU: s.CPU, Mem: s.Mem,
 				DiskFree: s.DiskFree, DiskTotal: s.DiskTotal,
-				UpBps: s.UpBps, DownBps: s.DownBps,
+				Tasks: a.taskCount(), UpBps: s.UpBps, DownBps: s.DownBps,
 			}
-			if err := protocol.Write(conn, protocol.TypeHeartbeat, hb); err != nil {
+			if err := a.write(protocol.TypeHeartbeat, hb); err != nil {
 				return fmt.Errorf("发送心跳失败：%v", err)
 			}
 		}
@@ -309,4 +307,340 @@ func hostname() string {
 func markRegistered(configPath string) {
 	dir := filepath.Dir(configPath)
 	_ = os.WriteFile(filepath.Join(dir, "registered"), []byte(time.Now().Format(time.RFC3339)+"\n"), 0o644)
+}
+
+// ---------- tasks ----------
+
+type agent struct {
+	cfg     *Config
+	cl      client.Client
+	conn    net.Conn
+	writeMu sync.Mutex
+	mu      sync.Mutex
+	tasks   map[int64]*task
+	done    chan error
+}
+
+func (a *agent) write(typ byte, v any) error {
+	a.writeMu.Lock()
+	defer a.writeMu.Unlock()
+	return protocol.Write(a.conn, typ, v)
+}
+
+func (a *agent) taskCount() int {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return len(a.tasks)
+}
+
+func (a *agent) readLoop() {
+	for {
+		typ, payload, err := protocol.Read(a.conn)
+		if err != nil {
+			a.done <- err
+			return
+		}
+		switch typ {
+		case protocol.TypeTaskAssign:
+			var as protocol.TaskAssign
+			if json.Unmarshal(payload, &as) == nil {
+				go a.startTask(as)
+			}
+		case protocol.TypeTaskStop:
+			var st protocol.TaskStop
+			if json.Unmarshal(payload, &st) == nil {
+				go a.stopTask(st.TaskID)
+			}
+		}
+	}
+}
+
+func (a *agent) startTask(as protocol.TaskAssign) {
+	log.Printf("收到任务 %d：%s / %s", as.TaskID, as.AnchorName, as.Platform)
+	dir := filepath.Join("/opt/liverecsync/slices", strconv.FormatInt(as.SessionID, 10))
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		a.state(as.TaskID, "failed", "创建切片目录失败："+err.Error())
+		return
+	}
+	_ = os.Remove(filepath.Join(dir, "segments.csv"))
+	t := &task{a: a, as: as, dir: dir, list: filepath.Join(dir, "segments.csv"), processed: map[string]bool{}, stopCh: make(chan struct{})}
+	a.mu.Lock()
+	a.tasks[as.TaskID] = t
+	a.mu.Unlock()
+	go t.run(as.URL, as.Headers, as.UA)
+}
+
+func (a *agent) stopTask(taskID int64) {
+	a.mu.Lock()
+	t := a.tasks[taskID]
+	a.mu.Unlock()
+	if t == nil {
+		return
+	}
+	t.stop()
+}
+
+func (a *agent) finishTask(taskID int64) {
+	a.mu.Lock()
+	delete(a.tasks, taskID)
+	a.mu.Unlock()
+}
+
+func (a *agent) state(taskID int64, state, detail string) {
+	_ = a.write(protocol.TypeTaskState, protocol.TaskState{TaskID: taskID, State: state, Detail: detail})
+}
+
+type task struct {
+	a         *agent
+	as        protocol.TaskAssign
+	dir       string
+	list      string
+	cmd       *exec.Cmd
+	processed map[string]bool
+	stopCh    chan struct{}
+	stopOnce  sync.Once
+	mu        sync.Mutex
+}
+
+func (t *task) stop() {
+	t.stopOnce.Do(func() {
+		close(t.stopCh)
+		if t.cmd != nil && t.cmd.Process != nil {
+			_ = t.cmd.Process.Signal(os.Interrupt)
+		}
+	})
+}
+
+func (t *task) run(streamURL string, headers map[string]string, ua string) {
+	sliceSec := t.as.SliceSeconds
+	if sliceSec < 10 {
+		sliceSec = 60
+	}
+	args := []string{
+		"-hide_banner", "-nostdin", "-loglevel", "warning",
+		"-rw_timeout", "15000000",
+	}
+	if ua != "" {
+		args = append(args, "-user_agent", ua)
+	}
+	if len(headers) > 0 {
+		var b strings.Builder
+		for k, v := range headers {
+			if strings.EqualFold(k, "User-Agent") {
+				continue
+			}
+			b.WriteString(k + ": " + v + "\r\n")
+		}
+		if b.Len() > 0 {
+			args = append(args, "-headers", b.String())
+		}
+	}
+	args = append(args,
+		"-i", streamURL,
+		"-map", "0:v:0", "-map", "0:a?",
+		"-c", "copy",
+		"-f", "segment",
+		"-segment_time", strconv.Itoa(sliceSec),
+		"-segment_format", "mpegts",
+		"-reset_timestamps", "1",
+		"-segment_list", t.list,
+		"-segment_list_type", "csv",
+		filepath.Join(t.dir, "rec_%05d.ts"),
+	)
+
+	logFile, err := os.OpenFile(filepath.Join(t.dir, "ffmpeg.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		t.a.state(t.as.TaskID, "failed", "打开日志失败")
+		t.a.finishTask(t.as.TaskID)
+		return
+	}
+	defer logFile.Close()
+
+	cmd := exec.Command("ffmpeg", args...)
+	cmd.Stdout = logFile
+	cmd.Stderr = logFile
+	if err := cmd.Start(); err != nil {
+		t.a.state(t.as.TaskID, "failed", "启动 ffmpeg 失败："+err.Error())
+		t.a.finishTask(t.as.TaskID)
+		return
+	}
+	t.mu.Lock()
+	t.cmd = cmd
+	t.mu.Unlock()
+	t.a.state(t.as.TaskID, "recording", "")
+
+	exited := make(chan error, 1)
+	go func() { exited <- cmd.Wait() }()
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case err := <-exited:
+			t.scan()
+			if !t.stopped() {
+				detail := "ffmpeg 退出"
+				if err != nil {
+					detail += "：" + err.Error()
+				}
+				t.a.state(t.as.TaskID, "failed", detail)
+			} else {
+				t.a.state(t.as.TaskID, "stopped", "")
+			}
+			t.a.finishTask(t.as.TaskID)
+			return
+		case <-t.stopCh:
+			if t.cmd != nil && t.cmd.Process != nil {
+				_ = t.cmd.Process.Signal(os.Interrupt)
+			}
+		case <-ticker.C:
+			t.scan()
+		}
+	}
+}
+
+func (t *task) stopped() bool {
+	select {
+	case <-t.stopCh:
+		return true
+	default:
+		return false
+	}
+}
+
+func (t *task) scan() {
+	data, err := os.ReadFile(t.list)
+	if err != nil {
+		return
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		parts := strings.Split(line, ",")
+		name := strings.TrimSpace(parts[0])
+		if name == "" {
+			continue
+		}
+		t.mu.Lock()
+		done := t.processed[name]
+		t.mu.Unlock()
+		if done {
+			continue
+		}
+		var start, end float64
+		if len(parts) > 1 {
+			start, _ = strconv.ParseFloat(strings.TrimSpace(parts[1]), 64)
+		}
+		if len(parts) > 2 {
+			end, _ = strconv.ParseFloat(strings.TrimSpace(parts[2]), 64)
+		}
+		seg := name
+		if !filepath.IsAbs(seg) {
+			seg = filepath.Join(t.dir, name)
+		}
+		if _, err := os.Stat(seg); err != nil {
+			continue
+		}
+		seq := seqOf(name)
+		dur := end - start
+		if dur <= 0 {
+			dur = float64(t.as.SliceSeconds)
+		}
+		if err := t.upload(seg, seq, dur); err != nil {
+			log.Printf("切片上传失败 seq=%d：%v（稍后重试）", seq, err)
+			continue
+		}
+		t.mu.Lock()
+		t.processed[name] = true
+		t.mu.Unlock()
+	}
+}
+
+func seqOf(name string) int {
+	base := filepath.Base(name)
+	digits := strings.TrimSuffix(strings.TrimPrefix(base, "rec_"), filepath.Ext(base))
+	n, _ := strconv.Atoi(digits)
+	return n
+}
+
+func (t *task) upload(path string, seq int, dur float64) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	h := sha256.New()
+	size, err := io.Copy(h, f)
+	if err != nil {
+		return err
+	}
+	sum := hex.EncodeToString(h.Sum(nil))
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return err
+	}
+
+	conn, err := t.a.cl.TCP(t.a.cfg.Control)
+	if err != nil {
+		return fmt.Errorf("打开上传通道失败：%v", err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Minute))
+
+	sliceID := randHex(16)
+	begin := protocol.SliceBegin{
+		SliceID: sliceID, VPSID: t.a.cfg.VPSID, SessionID: t.as.SessionID, TaskID: t.as.TaskID,
+		Seq: seq, Size: size, SHA256: sum, Duration: dur,
+		RoomKey: t.as.RoomKey, Platform: t.as.Platform, AnchorName: t.as.AnchorName,
+	}
+	if err := protocol.Write(conn, protocol.TypeSliceBegin, begin); err != nil {
+		return err
+	}
+	buf := make([]byte, 256<<10)
+	var off uint64
+	for {
+		n, rerr := f.Read(buf)
+		if n > 0 {
+			payload := make([]byte, 8+n)
+			binary.BigEndian.PutUint64(payload[:8], off)
+			copy(payload[8:], buf[:n])
+			if err := protocol.WriteRaw(conn, protocol.TypeSliceChunk, payload); err != nil {
+				return err
+			}
+			off += uint64(n)
+		}
+		if rerr == io.EOF {
+			break
+		}
+		if rerr != nil {
+			return rerr
+		}
+	}
+	if err := protocol.Write(conn, protocol.TypeSliceEnd, protocol.SliceEnd{SliceID: sliceID, SHA256: sum}); err != nil {
+		return err
+	}
+	typ, payload, err := protocol.Read(conn)
+	if err != nil {
+		return err
+	}
+	if typ != protocol.TypeSliceAck {
+		return fmt.Errorf("意外的响应 %d", typ)
+	}
+	var ack protocol.SliceAck
+	if json.Unmarshal(payload, &ack) != nil {
+		return fmt.Errorf("响应无法解析")
+	}
+	if !ack.OK {
+		return fmt.Errorf("NAS 拒绝：%s", ack.Error)
+	}
+	_ = os.Remove(path)
+	return nil
+}
+
+func randHex(n int) string {
+	b := make([]byte, n)
+	if _, err := rand.Read(b); err != nil {
+		return strconv.FormatInt(time.Now().UnixNano(), 16)
+	}
+	return hex.EncodeToString(b)
 }

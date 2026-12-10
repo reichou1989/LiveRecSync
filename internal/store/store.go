@@ -89,6 +89,18 @@ func (s *Store) migrate() error {
 			token_enc BLOB NOT NULL,
 			expires_at INTEGER NOT NULL,
 			used_at INTEGER NOT NULL DEFAULT 0)`,
+		`CREATE TABLE IF NOT EXISTS slices (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			session_id INTEGER NOT NULL,
+			vps_id INTEGER NOT NULL,
+			seq INTEGER NOT NULL,
+			path TEXT NOT NULL,
+			size INTEGER NOT NULL DEFAULT 0,
+			sha256 TEXT NOT NULL DEFAULT '',
+			duration REAL NOT NULL DEFAULT 0,
+			first_pts REAL NOT NULL DEFAULT 0,
+			last_pts REAL NOT NULL DEFAULT 0,
+			received_at INTEGER NOT NULL)`,
 		`CREATE TABLE IF NOT EXISTS events (
 			id INTEGER PRIMARY KEY AUTOINCREMENT,
 			ts INTEGER NOT NULL,
@@ -512,4 +524,49 @@ func (s *Store) PendingTokens() ([]VPSTokenRow, error) {
 		out = append(out, t)
 	}
 	return out, rows.Err()
+}
+
+// ---------- remote slices ----------
+
+type SliceRow struct {
+	ID         int64
+	SessionID  int64
+	VPSID      int64
+	Seq        int
+	Path       string
+	Size       int64
+	SHA256     string
+	Duration   float64
+	FirstPTS   float64
+	LastPTS    float64
+	ReceivedAt int64
+}
+
+func (s *Store) AddSlice(v SliceRow) error {
+	_, err := s.db.Exec(`INSERT INTO slices(session_id, vps_id, seq, path, size, sha256, duration, first_pts, last_pts, received_at)
+		VALUES(?,?,?,?,?,?,?,?,?,?)`, v.SessionID, v.VPSID, v.Seq, v.Path, v.Size, v.SHA256, v.Duration, v.FirstPTS, v.LastPTS, time.Now().Unix())
+	return err
+}
+
+func (s *Store) SlicesBySession(sessionID int64) ([]SliceRow, error) {
+	rows, err := s.db.Query(`SELECT id, session_id, vps_id, seq, path, size, sha256, duration, first_pts, last_pts, received_at
+		FROM slices WHERE session_id=? ORDER BY seq`, sessionID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []SliceRow
+	for rows.Next() {
+		var v SliceRow
+		if err := rows.Scan(&v.ID, &v.SessionID, &v.VPSID, &v.Seq, &v.Path, &v.Size, &v.SHA256, &v.Duration, &v.FirstPTS, &v.LastPTS, &v.ReceivedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, v)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) DeleteSlice(id int64) error {
+	_, err := s.db.Exec(`DELETE FROM slices WHERE id=?`, id)
+	return err
 }

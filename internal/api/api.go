@@ -23,10 +23,12 @@ import (
 	"liverecsync/internal/model"
 	"liverecsync/internal/platform"
 	"liverecsync/internal/netx"
+	"liverecsync/internal/protocol"
 	"liverecsync/internal/recorder"
 	"liverecsync/internal/resolve"
 	"liverecsync/internal/sched"
 	"liverecsync/internal/tunnel"
+	"liverecsync/internal/vpslink"
 	"liverecsync/internal/secret"
 	"liverecsync/internal/store"
 	"liverecsync/internal/version"
@@ -66,6 +68,7 @@ type Server struct {
 	Cred     *cred.Provider
 	Sched    *sched.Scheduler
 	Tunnel   *tunnel.Server
+	Link     *vpslink.Link
 	Started  time.Time
 
 	hysteriaMu     sync.Mutex
@@ -100,6 +103,8 @@ func (s *Server) Routes() *http.ServeMux {
 	mux.HandleFunc("POST /api/rooms/{id}/stop", s.handleStopRoom)
 	mux.HandleFunc("POST /api/debug/record", s.handleDebugRecord)
 	mux.HandleFunc("POST /api/proxy/test", s.handleProxyTest)
+	mux.HandleFunc("POST /api/debug/assign", s.handleDebugAssign)
+	mux.HandleFunc("POST /api/debug/stop", s.handleDebugStop)
 	mux.HandleFunc("GET /api/vps", s.handleVPSList)
 	mux.HandleFunc("POST /api/vps", s.handleVPSCreate)
 	mux.HandleFunc("DELETE /api/vps/{id}", s.handleVPSDelete)
@@ -1194,4 +1199,69 @@ func readJSON(r *http.Request, v any) error {
 		return err
 	}
 	return nil
+}
+
+// handleDebugAssign sends a remote recording task to a VPS (development only).
+func (s *Server) handleDebugAssign(w http.ResponseWriter, r *http.Request) {
+	if !s.Cfg.Dev && os.Getenv("LRS_ALLOW_DEBUG") != "1" {
+		http.NotFound(w, r)
+		return
+	}
+	if s.Link == nil {
+		writeError(w, http.StatusServiceUnavailable, "隧道未启用")
+		return
+	}
+	var req struct {
+		VPSID   int64  `json:"vps_id"`
+		URL     string `json:"url"`
+		Anchor  string `json:"anchor"`
+		Segment int    `json:"segment"`
+	}
+	if err := readJSON(r, &req); err != nil || req.URL == "" {
+		writeError(w, http.StatusBadRequest, "需要 url")
+		return
+	}
+	if !s.Link.IsOnline(req.VPSID) {
+		writeError(w, http.StatusConflict, "VPS 不在线")
+		return
+	}
+	anchor := req.Anchor
+	if anchor == "" {
+		anchor = "debug"
+	}
+	sessionID, err := s.Store.AddSession(0, "soop", anchor, "remote")
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	task := protocol.TaskAssign{
+		TaskID: sessionID, SessionID: sessionID, RoomKey: "debug", Platform: "soop",
+		AnchorName: anchor, URL: req.URL, SliceSeconds: req.Segment,
+	}
+	s.Link.RegisterTask(task)
+	if err := s.Link.Send(req.VPSID, protocol.TypeTaskAssign, task); err != nil {
+		s.Link.UnregisterTask(task.TaskID)
+		_ = s.Store.CloseSession(sessionID, 0, "派发失败")
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "session_id": sessionID})
+}
+
+func (s *Server) handleDebugStop(w http.ResponseWriter, r *http.Request) {
+	if !s.Cfg.Dev && os.Getenv("LRS_ALLOW_DEBUG") != "1" {
+		http.NotFound(w, r)
+		return
+	}
+	var req struct {
+		SessionID int64 `json:"session_id"`
+	}
+	if err := readJSON(r, &req); err != nil || req.SessionID == 0 {
+		writeError(w, http.StatusBadRequest, "需要 session_id")
+		return
+	}
+	if s.Link != nil {
+		s.Link.CloseSession(req.SessionID, "调试停止")
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
