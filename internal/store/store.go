@@ -109,6 +109,15 @@ func (s *Store) Settings() (model.Settings, error) {
 	if err := json.Unmarshal(raw, &out); err != nil {
 		return model.DefaultSettings(), nil
 	}
+	// 旧版本只有 line1_host/line2_host，升级时迁移到 lines
+	if len(out.Lines) == 0 {
+		if out.Line1Host != "" {
+			out.Lines = append(out.Lines, model.LineCfg{Host: out.Line1Host})
+		}
+		if out.Line2Host != "" {
+			out.Lines = append(out.Lines, model.LineCfg{Host: out.Line2Host})
+		}
+	}
 	return out, nil
 }
 

@@ -9,10 +9,18 @@ type Settings struct {
 	CheckSeconds   int    `json:"check_seconds"`
 	PauseFailures  int    `json:"pause_failures"`
 	LogRetention   int    `json:"log_retention_days"`
-	UDPPort        int    `json:"udp_port"`
-	Line1Host      string `json:"line1_host"`
-	Line2Host      string `json:"line2_host"`
-	BandwidthMbps  int    `json:"bandwidth_mbps"`
+	UDPPort        int       `json:"udp_port"`
+	Line1Host      string    `json:"line1_host"`
+	Line2Host      string    `json:"line2_host"`
+	BandwidthMbps  int       `json:"bandwidth_mbps"`
+	ReturnEnabled  bool      `json:"return_enabled"`
+	Multiline      bool      `json:"multiline_enabled"`
+	Lines          []LineCfg `json:"lines"`
+}
+
+type LineCfg struct {
+	Host string `json:"host"`
+	IP   string `json:"ip"`
 }
 
 func DefaultSettings() Settings {
@@ -24,6 +32,7 @@ func DefaultSettings() Settings {
 		LogRetention:   30,
 		UDPPort:        50506,
 		BandwidthMbps:  0,
+		ReturnEnabled:  true,
 	}
 }
 

@@ -50,6 +50,12 @@ async function save() {
   if (!form.value) return
   saving.value = true
   try {
+    if (form.value.multiline_enabled) {
+      if (!Array.isArray(form.value.lines) || form.value.lines.length < 2) {
+        form.value.lines = [{ host: '', ip: '' }, { host: '', ip: '' }]
+      }
+      form.value.lines = form.value.lines.map((l) => ({ host: (l.host || '').trim(), ip: (l.ip || '').trim() }))
+    }
     const body = { settings: form.value }
     if (proxyInput.value.trim() !== '') body.proxy_url = proxyInput.value.trim()
     await put('api/settings', body)
@@ -127,6 +133,48 @@ function sourceLabel(s) {
 
 const proxyTest = ref(null)
 const proxyTesting = ref(false)
+
+const lineCount = ref(2)
+
+watch(
+  form,
+  (f) => {
+    if (!f) return
+    if (!Array.isArray(f.lines)) f.lines = []
+    if (f.multiline_enabled && f.lines.length < 2) {
+      f.lines = [{ host: '', ip: '' }, { host: '', ip: '' }]
+    }
+    lineCount.value = Math.max(2, f.lines.length)
+  },
+  { deep: false }
+)
+
+watch(
+  () => (form.value ? form.value.multiline_enabled : false),
+  (v) => {
+    if (!v || !form.value) return
+    if (!Array.isArray(form.value.lines)) form.value.lines = []
+    while (form.value.lines.length < 2) form.value.lines.push({ host: '', ip: '' })
+    lineCount.value = Math.max(2, form.value.lines.length)
+  }
+)
+
+watch(lineCount, (n) => {
+  if (!form.value) return
+  const lines = form.value.lines
+  while (lines.length < n) lines.push({ host: '', ip: '' })
+  if (lines.length > n) lines.length = n
+})
+
+async function clearProxy() {
+  try {
+    await put('api/settings', { settings: form.value, proxy_url: '' })
+    notify('代理已清除')
+    await loadSettings()
+  } catch (e) {
+    notify(e.message)
+  }
+}
 
 async function testProxy() {
   proxyTesting.value = true
@@ -326,45 +374,77 @@ onMounted(() => {
         </div>
 
         <div class="card" v-show="section === 'network'">
-          <h2>网络</h2>
+          <h2>网络 · SOCKS5 代理</h2>
           <div class="field">
-            <label>SOCKS5 代理（只用于取流地址）</label>
-            <div class="row">
+            <label>代理地址（只用于获取直播流地址）</label>
+            <div class="input-row">
               <input
                 type="password"
                 v-model="proxyInput"
                 :placeholder="state.hasProxy ? '已设置，留空表示不修改' : 'socks5h://用户:密码@主机:端口'"
               />
-              <button v-if="state.hasProxy" class="btn small" @click="save">清除</button>
+              <button class="btn small" :disabled="proxyTesting" @click="testProxy">{{ proxyTesting ? '测试中…' : '测试' }}</button>
+              <button v-if="state.hasProxy" class="btn small" @click="clearProxy">清除</button>
             </div>
-            <button class="btn small" :disabled="proxyTesting" @click="testProxy">{{ proxyTesting ? '测试中…' : '测试' }}</button>
             <div v-if="proxyTest" class="hint" :class="proxyTest.ok ? 'ok' : 'bad'" style="margin-top: 6px">
-              <template v-if="proxyTest.ok">代理可用 · 出口 IP {{ proxyTest.exit_ip }} · 延迟 {{ proxyTest.http_ms }} ms</template>
+              <template v-if="proxyTest.ok">可用 · 出口 IP {{ proxyTest.exit_ip }} · {{ proxyTest.http_ms }} ms</template>
               <template v-else>{{ proxyTest.error }}</template>
             </div>
             <div class="hint">哪些平台走代理，在“账号”里按平台设置</div>
           </div>
-          <div class="grid2">
-            <div class="field">
-              <label>线路 1 域名</label>
-              <input type="text" v-model="form.line1_host" placeholder="ddns1.example.com" />
+        </div>
+
+        <div class="card" v-show="section === 'network'">
+          <h2>网络 · 回传</h2>
+          <label class="switch">
+            <input type="checkbox" v-model="form.return_enabled" />
+            <span class="track"></span>
+            <span class="hint">{{ form.return_enabled ? '已开启' : '未开启' }}</span>
+          </label>
+
+          <template v-if="form.return_enabled">
+            <div class="grid2" style="margin-top: 14px">
+              <div class="field">
+                <label>回传限速（Mbps，0 = 不限）</label>
+                <input type="number" v-model.number="form.bandwidth_mbps" min="0" max="200" />
+                <div class="hint">Brutal 拥塞控制按这个速率从 VPS 发送</div>
+              </div>
+              <div class="field">
+                <label>回传端口（UDP）</label>
+                <input type="number" v-model.number="form.udp_port" min="1024" max="65535" />
+                <div class="hint">修改后需重启应用，路由器映射要同步修改</div>
+              </div>
             </div>
-            <div class="field">
-              <label>线路 2 域名</label>
-              <input type="text" v-model="form.line2_host" placeholder="ddns2.example.com" />
-              <div class="hint">VPS 接入时使用（M2 启用）</div>
-            </div>
-          </div>
-          <div class="field" style="max-width: 280px">
-            <label>回传限速（Mbps，0 = 不限）</label>
-            <input type="number" v-model.number="form.bandwidth_mbps" min="0" max="200" />
-            <div class="hint">Brutal 拥塞控制按这个速率从 VPS 发送</div>
-          </div>
-          <div class="field" style="max-width: 280px">
-            <label>回传 UDP 端口</label>
-            <input type="number" v-model.number="form.udp_port" min="1024" max="65535" />
-            <div class="hint">修改后需重启应用，路由器映射要同步修改</div>
-          </div>
+
+            <label class="switch" style="margin-top: 4px">
+              <input type="checkbox" v-model="form.multiline_enabled" />
+              <span class="track"></span>
+              <span class="hint">{{ form.multiline_enabled ? '多线路回传已开启' : '单线路回传' }}</span>
+            </label>
+
+            <template v-if="form.multiline_enabled">
+              <div class="field" style="max-width: 240px; margin-top: 14px">
+                <label>线路数量</label>
+                <select v-model.number="lineCount">
+                  <option :value="2">2 条</option>
+                  <option :value="3">3 条</option>
+                  <option :value="4">4 条</option>
+                </select>
+              </div>
+              <div v-for="(line, i) in form.lines" :key="i" class="grid2">
+                <div class="field">
+                  <label>线路 {{ i + 1 }} 域名</label>
+                  <input type="text" v-model="line.host" :placeholder="'ddns' + (i + 1) + '.example.com'" />
+                </div>
+                <div class="field">
+                  <label>线路 {{ i + 1 }} IP（可选）</label>
+                  <input type="text" v-model="line.ip" placeholder="公网 IP" />
+                </div>
+              </div>
+            </template>
+
+            <div class="hint" style="margin-top: 6px">VPS 接入时使用（M2）</div>
+          </template>
         </div>
 
         <div class="card" v-show="section === 'platforms'">

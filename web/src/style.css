@@ -220,3 +220,6 @@ textarea { min-height: 88px; resize: vertical; font-family: ui-monospace, Consol
 .settings-body { min-width: 0; }
 .progress { height: 8px; border-radius: 999px; background: var(--hover); overflow: hidden; }
 .progress .bar { height: 100%; background: var(--accent); border-radius: 999px; transition: width .2s; }
+
+.input-row { display: flex; gap: 8px; align-items: center; }
+.input-row input { flex: 1; }
