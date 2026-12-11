@@ -97,4 +97,5 @@ done
 
 echo "接入超时，最近日志："
 journalctl -u liverecsync-vps -n 20 --no-pager || true
+echo "请确认 NAS 已开启回传，并在路由器/防火墙同时放行 TCP 与 UDP 的同一端口（默认 50506）。"
 exit 1

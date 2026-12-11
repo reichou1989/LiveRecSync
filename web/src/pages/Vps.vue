@@ -52,6 +52,17 @@ function fmtSize(n) {
 function fmtPct(n) {
   return n ? n.toFixed(0) + '%' : '—'
 }
+function vpsOnline(id) {
+  const v = state.vps.find((x) => x.id === id)
+  return !!(v && v.online)
+}
+function dataDown(v) {
+  return !!(v.online && v.stats && v.stats.data_known && !v.stats.data_ok)
+}
+function downMin(ts) {
+  if (!ts) return 0
+  return Math.max(0, Math.floor((Date.now() / 1000 - ts) / 60))
+}
 
 async function create() {
   busy.value = true
@@ -132,6 +143,7 @@ onMounted(() => {
             <td>{{ v.name }}</td>
             <td>
               <span class="tag" :class="v.online ? 'ok' : 'bad'">{{ v.online ? '在线' : '离线' }}</span>
+              <span v-if="dataDown(v)" class="tag bad" style="margin-left: 4px">回传异常 {{ downMin(v.stats.data_ok_at) }} 分</span>
             </td>
             <td>{{ v.version || '—' }}<span class="hint" v-if="v.arch"> / {{ v.arch }}</span></td>
             <td class="mono">{{ v.hostname || '—' }}</td>
@@ -171,7 +183,10 @@ onMounted(() => {
         </thead>
         <tbody>
           <tr v-for="t in tasks" :key="t.task_id">
-            <td>{{ vpsName(t.vps_id) }}</td>
+            <td>
+              {{ vpsName(t.vps_id) }}
+              <span v-if="!vpsOnline(t.vps_id)" class="tag bad" style="margin-left: 6px">断联中</span>
+            </td>
             <td>{{ t.anchor }}</td>
             <td>{{ platformName(t.platform) }}</td>
             <td>{{ dur(t.started_at) }}</td>
@@ -207,7 +222,7 @@ onMounted(() => {
         </div>
         <p class="hint">
           安装脚本会从 GitHub 下载程序、校验签名、注册 systemd 服务，然后用这条命令里的令牌连回 NAS。
-          接入成功后这里会显示"在线"。
+          接入成功后这里会显示"在线"。NAS 侧的路由器/防火墙需要同时放行 <b>TCP</b> 与 <b>UDP</b> 的同一端口（默认 50506）。
         </p>
         <div class="actions">
           <button class="btn" @click="dialog = false">关闭</button>

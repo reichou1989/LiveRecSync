@@ -23,7 +23,7 @@ type Scheduler struct {
 	Resolver    *resolve.Resolver
 	Rec         *recorder.Manager
 	Link        *vpslink.Link
-	TunnelStats func(vpsID int64) (diskFree, diskTotal int64, ok bool)
+	TunnelStats func(vpsID int64) (TunnelState, bool)
 	Settings    func() model.Settings
 	YtdlpPath   func() string
 	Logf        func(string, ...any)
@@ -37,13 +37,23 @@ type Scheduler struct {
 	resumeGrace  map[int64]time.Time
 }
 
+// TunnelState is the health snapshot of one remote host used for dispatch.
+type TunnelState struct {
+	DiskFree  int64
+	DiskTotal int64
+	DataOK    bool
+	DataKnown bool
+	DataOKAt  time.Time
+}
+
 type assignment struct {
-	vpsID    int64
-	taskID   int64
-	roomID   int64
-	anchor   string
-	platform string
-	started  time.Time
+	vpsID        int64
+	taskID       int64
+	roomID       int64
+	anchor       string
+	platform     string
+	started      time.Time
+	offlineSince time.Time
 }
 
 type AssignmentInfo struct {
@@ -232,9 +242,26 @@ func (s *Scheduler) checkRemote(r model.Room, res *resolve.Result, settings mode
 
 	if assigned {
 		if !s.Link.IsOnline(a.vpsID) {
-			s.stopRemote(r.ID, a, "VPS 离线")
+			// 控制通道断开不等于任务结束：给重连留窗口，超过 20 分钟才关闭会话。
+			s.mu.Lock()
+			if a.offlineSince.IsZero() {
+				a.offlineSince = time.Now()
+				s.remote[r.ID] = a
+				s.Logf("room %d: VPS %d offline, waiting for reconnect", r.ID, a.vpsID)
+				s.Store.LogEvent("warn", "vps", "远程主机断联，等待重连", r.ID)
+			}
+			s.mu.Unlock()
+			if time.Since(a.offlineSince) > 20*time.Minute {
+				s.stopRemote(r.ID, a, "VPS 断联超过 20 分钟")
+			}
 			return
 		}
+		s.mu.Lock()
+		if !a.offlineSince.IsZero() {
+			a.offlineSince = time.Time{}
+			s.remote[r.ID] = a
+		}
+		s.mu.Unlock()
 		if res.Live {
 			s.mu.Lock()
 			delete(s.notLiveSince, r.ID)
@@ -416,8 +443,19 @@ func (s *Scheduler) pickVPS() (int64, bool) {
 			continue
 		}
 		if s.TunnelStats != nil {
-			if free, total, ok := s.TunnelStats(id); ok && total > 0 && free < defaultDiskMin {
-				continue
+			if tst, ok := s.TunnelStats(id); ok {
+				if tst.DiskTotal > 0 && tst.DiskFree < defaultDiskMin {
+					continue
+				}
+				// 回传通道（UDP）异常时：磁盘剩余 ≤30% 或断开 >5 分钟，停止派发。
+				if tst.DataKnown && !tst.DataOK {
+					if time.Since(tst.DataOKAt) > 5*time.Minute {
+						continue
+					}
+					if tst.DiskTotal > 0 && float64(tst.DiskFree)/float64(tst.DiskTotal) <= 0.30 {
+						continue
+					}
+				}
 			}
 		}
 		if counts[id] < bestCount {
@@ -481,17 +519,26 @@ func (s *Scheduler) tryReplace(r model.Room, res *resolve.Result) bool {
 }
 
 // OnTaskResumed re-attaches a task that was already running on the host (for
-// example after the NAS restarted and lost its in-memory assignments).
-func (s *Scheduler) OnTaskResumed(vpsID, taskID int64) {
+// example after the NAS restarted and lost its in-memory assignments). It
+// returns false when the task no longer has an open session, in which case the
+// caller should tell the VPS to stop it.
+func (s *Scheduler) OnTaskResumed(vpsID, taskID int64) bool {
 	sess, err := s.Store.SessionByID(taskID)
 	if err != nil || sess == nil || sess.State != "recording" || sess.Mode != "remote" || sess.RoomID == 0 {
-		return
+		return false
 	}
 	if _, err := s.Store.Room(sess.RoomID); err != nil {
-		return
+		return false
 	}
 	s.mu.Lock()
-	if _, ok := s.remote[sess.RoomID]; !ok {
+	if a, ok := s.remote[sess.RoomID]; ok {
+		if a.taskID != taskID {
+			s.mu.Unlock()
+			return false
+		}
+		a.offlineSince = time.Time{}
+		s.remote[sess.RoomID] = a
+	} else {
 		s.remote[sess.RoomID] = assignment{
 			vpsID: vpsID, taskID: taskID, roomID: sess.RoomID,
 			anchor: sess.AnchorName, platform: sess.Platform, started: time.Unix(sess.StartedAt, 0),
@@ -500,4 +547,5 @@ func (s *Scheduler) OnTaskResumed(vpsID, taskID int64) {
 	delete(s.resumeGrace, sess.RoomID)
 	s.mu.Unlock()
 	s.Store.LogEvent("info", "vps", "断联恢复：重新接管远程任务", sess.RoomID)
+	return true
 }

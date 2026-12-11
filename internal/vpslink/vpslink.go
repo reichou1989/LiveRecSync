@@ -37,7 +37,7 @@ type Link struct {
 	FFprobe       string
 	Logf          func(string, ...any)
 	OnTaskFailed  func(sessionID int64)
-	OnTaskResumed func(vpsID, taskID int64)
+	OnTaskResumed func(vpsID, taskID int64) bool
 
 	mu    sync.Mutex
 	conns map[int64]net.Conn
@@ -149,7 +149,10 @@ func (l *Link) OnFrame(vpsID int64, c net.Conn, typ byte, payload []byte) {
 				l.OnTaskFailed(st.TaskID)
 			}
 			if st.State == "recording" && l.OnTaskResumed != nil {
-				l.OnTaskResumed(vpsID, st.TaskID)
+				if !l.OnTaskResumed(vpsID, st.TaskID) {
+					// 会话已经结束（例如断联超过 20 分钟被关闭），让主机停掉遗留任务。
+					_ = protocol.Write(c, protocol.TypeTaskStop, protocol.TaskStop{TaskID: st.TaskID, Reason: "任务已结束"})
+				}
 			}
 		}
 	}

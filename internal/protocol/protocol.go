@@ -49,6 +49,9 @@ type Heartbeat struct {
 	Tasks     int     `json:"tasks"`
 	UpBps     int64   `json:"up_bps"`
 	DownBps   int64   `json:"down_bps"`
+	// DataOK reports whether the Hysteria data channel (slice upload) is
+	// usable. nil means the agent predates this field.
+	DataOK *bool `json:"data_ok,omitempty"`
 }
 
 type Ack struct {

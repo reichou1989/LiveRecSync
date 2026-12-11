@@ -395,9 +395,9 @@ onMounted(() => {
                 <div class="hint">Brutal 拥塞控制按这个速率从远程主机发送</div>
               </div>
               <div class="field">
-                <label>回传端口（UDP）</label>
+                <label>端口（TCP + UDP）</label>
                 <input type="number" v-model.number="form.udp_port" min="1024" max="65535" />
-                <div class="hint">修改后需重启应用，路由器映射要同步修改</div>
+                <div class="hint">TCP 走控制/心跳/派发，UDP 只走切片回传；路由器需同时放行两条协议</div>
               </div>
             </div>
 

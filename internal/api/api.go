@@ -1234,6 +1234,7 @@ func (s *Server) handleDebugAssign(w http.ResponseWriter, r *http.Request) {
 	}
 	var req struct {
 		VPSID   int64  `json:"vps_id"`
+		RoomID  int64  `json:"room_id"`
 		URL     string `json:"url"`
 		Anchor  string `json:"anchor"`
 		Segment int    `json:"segment"`
@@ -1250,7 +1251,7 @@ func (s *Server) handleDebugAssign(w http.ResponseWriter, r *http.Request) {
 	if anchor == "" {
 		anchor = "debug"
 	}
-	sessionID, err := s.Store.AddSession(0, "soop", anchor, "remote")
+	sessionID, err := s.Store.AddSession(req.RoomID, "soop", anchor, "remote")
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return

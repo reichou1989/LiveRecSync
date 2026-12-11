@@ -223,9 +223,15 @@ func main() {
 	link.RecoverAssemblies()
 	link.OnTaskResumed = scheduler.OnTaskResumed
 	if tun != nil {
-		scheduler.TunnelStats = func(id int64) (int64, int64, bool) {
+		scheduler.TunnelStats = func(id int64) (sched.TunnelState, bool) {
 			st, ok := tun.Stats(id)
-			return st.DiskFree, st.DiskTotal, ok
+			if !ok {
+				return sched.TunnelState{}, false
+			}
+			return sched.TunnelState{
+				DiskFree: st.DiskFree, DiskTotal: st.DiskTotal,
+				DataOK: st.DataOK, DataKnown: st.DataKnown, DataOKAt: time.Unix(st.DataOKAt, 0),
+			}, true
 		}
 	}
 

@@ -1,10 +1,12 @@
-// Command liverecsync-vps is the VPS-side agent: it connects back to the NAS
-// through the embedded Hysteria tunnel and keeps a heartbeat.
+// Command liverecsync-vps is the VPS-side agent: it keeps a TCP control
+// connection to the NAS (heartbeat, tasks, monitoring) and uploads recorded
+// slices through the embedded Hysteria data channel.
 package main
 
 import (
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/tls"
 	"crypto/x509"
 	"encoding/binary"
 	"encoding/hex"
@@ -32,6 +34,8 @@ import (
 
 var version = "dev"
 
+const dataTarget = "127.0.0.1:38471"
+
 type Config struct {
 	VPSID    int64    `json:"vps_id,omitempty"`
 	Password string   `json:"password,omitempty"`
@@ -49,6 +53,10 @@ func main() {
 	log.SetFlags(log.LstdFlags)
 	log.SetPrefix("[liverecsync-vps] ")
 
+	// 任务管理器是进程级单例：控制通道断开、回传通道重连都不影响已开始的
+	// 录制任务和上传队列。
+	a := &agent{cfgPath: *cfgPath, tasks: map[int64]*task{}}
+
 	for {
 		cfg, err := loadConfig(*cfgPath)
 		if err != nil {
@@ -56,11 +64,20 @@ func main() {
 			time.Sleep(10 * time.Second)
 			continue
 		}
-		if err := run(cfg, *cfgPath); err != nil {
-			log.Printf("连接中断：%v（5 秒后重试）", err)
-			time.Sleep(5 * time.Second)
+		a.applyConfig(*cfg)
+		if cfg.Token != "" {
+			if err := a.bootstrap(); err != nil {
+				log.Printf("%v（10 秒后重试）", err)
+				time.Sleep(10 * time.Second)
+				continue
+			}
+			continue // 重新加载正式配置
 		}
+		break
 	}
+
+	go a.dataLoop()
+	a.controlLoop()
 }
 
 func loadConfig(path string) (*Config, error) {
@@ -76,7 +93,7 @@ func loadConfig(path string) (*Config, error) {
 		cfg.Port = 50506
 	}
 	if cfg.Control == "" {
-		cfg.Control = "127.0.0.1:38471"
+		cfg.Control = dataTarget
 	}
 	if len(cfg.Hosts) == 0 {
 		return nil, fmt.Errorf("配置里没有线路地址")
@@ -99,35 +116,107 @@ func saveConfig(path string, cfg *Config) error {
 	return os.Rename(tmp, path)
 }
 
-func run(cfg *Config, path string) error {
-	if cfg.Token != "" {
-		return bootstrap(cfg, path)
+func hostname() string {
+	h, err := os.Hostname()
+	if err != nil {
+		return ""
 	}
-	return normal(cfg, path)
+	return h
 }
 
-func bootstrap(cfg *Config, path string) error {
-	cl, _, err := connect(cfg, cfg.Token)
+func markRegistered(configPath string) {
+	dir := filepath.Dir(configPath)
+	_ = os.WriteFile(filepath.Join(dir, "registered"), []byte(time.Now().Format(time.RFC3339)+"\n"), 0o644)
+}
+
+// ---------- agent ----------
+
+type agent struct {
+	cfgPath string
+
+	cfgMu sync.Mutex
+	cfg   Config
+
+	ctrlMu  sync.Mutex
+	ctrl    net.Conn
+	writeMu sync.Mutex
+
+	dataMu sync.Mutex
+	data   client.Client
+
+	tasksMu sync.Mutex
+	tasks   map[int64]*task
+}
+
+func (a *agent) config() Config {
+	a.cfgMu.Lock()
+	defer a.cfgMu.Unlock()
+	return a.cfg
+}
+
+func (a *agent) applyConfig(cfg Config) {
+	a.cfgMu.Lock()
+	a.cfg = cfg
+	a.cfgMu.Unlock()
+}
+
+func (a *agent) setControl(c net.Conn) {
+	a.ctrlMu.Lock()
+	a.ctrl = c
+	a.ctrlMu.Unlock()
+}
+
+func (a *agent) dataClient() client.Client {
+	a.dataMu.Lock()
+	defer a.dataMu.Unlock()
+	return a.data
+}
+
+func (a *agent) setData(c client.Client) {
+	a.dataMu.Lock()
+	a.data = c
+	a.dataMu.Unlock()
+}
+
+func (a *agent) restartData() {
+	a.dataMu.Lock()
+	cl := a.data
+	a.data = nil
+	a.dataMu.Unlock()
+	if cl != nil {
+		_ = cl.Close()
+	}
+}
+
+func (a *agent) dataTarget() string {
+	cfg := a.config()
+	if cfg.Control != "" {
+		return cfg.Control
+	}
+	return dataTarget
+}
+
+func (a *agent) write(typ byte, v any) error {
+	a.ctrlMu.Lock()
+	c := a.ctrl
+	a.ctrlMu.Unlock()
+	if c == nil {
+		return fmt.Errorf("控制通道未连接")
+	}
+	a.writeMu.Lock()
+	defer a.writeMu.Unlock()
+	return protocol.Write(c, typ, v)
+}
+
+// ---------- bootstrap ----------
+
+func (a *agent) bootstrap() error {
+	cfg := a.config()
+	conn, w, err := dialControl(&cfg, cfg.Token)
 	if err != nil {
 		return fmt.Errorf("连接 NAS 失败：%v", err)
 	}
-	defer cl.Close()
-
-	conn, err := cl.TCP(cfg.Control)
-	if err != nil {
-		return fmt.Errorf("打开控制通道失败：%v", err)
-	}
-	defer conn.Close()
-
-	if err := protocol.Write(conn, protocol.TypeHello, protocol.Hello{
-		Token: cfg.Token, Version: version, Arch: runtime.GOARCH, Hostname: hostname(),
-	}); err != nil {
-		return err
-	}
-	w, err := readWelcome(conn)
-	if err != nil {
-		return err
-	}
+	_ = conn.Close()
 
 	cfg.VPSID = w.VPSID
 	cfg.Password = w.Password
@@ -140,88 +229,109 @@ func bootstrap(cfg *Config, path string) error {
 	if w.Port > 0 {
 		cfg.Port = w.Port
 	}
-	cfg.Control = "127.0.0.1:38471"
-	if err := saveConfig(path, cfg); err != nil {
+	cfg.Control = dataTarget
+	if err := saveConfig(a.cfgPath, &cfg); err != nil {
 		return fmt.Errorf("保存配置失败：%v", err)
 	}
-	markRegistered(path)
+	a.applyConfig(cfg)
+	markRegistered(a.cfgPath)
 	log.Printf("接入成功：VPS #%d %s", w.VPSID, w.Name)
-
-	return normal(cfg, path)
+	return nil
 }
 
-func normal(cfg *Config, path string) error {
-	cl, _, err := connect(cfg, cfg.Password)
-	if err != nil {
-		return fmt.Errorf("连接 NAS 失败：%v", err)
-	}
-	defer cl.Close()
+// ---------- control channel (TCP + TLS) ----------
 
-	conn, err := cl.TCP(cfg.Control)
-	if err != nil {
-		return fmt.Errorf("打开控制通道失败：%v", err)
-	}
-	defer conn.Close()
-
-	if err := protocol.Write(conn, protocol.TypeHello, protocol.Hello{
-		VPSID: cfg.VPSID, Password: cfg.Password, Version: version, Arch: runtime.GOARCH, Hostname: hostname(),
-	}); err != nil {
-		return err
-	}
-	w, err := readWelcome(conn)
-	if err != nil {
-		return err
-	}
-	changed := false
-	if w.Obfs != "" && w.Obfs != cfg.Obfs {
-		cfg.Obfs = w.Obfs
-		changed = true
-	}
-	if w.CertSHA256 != "" && w.CertSHA256 != cfg.Pin {
-		cfg.Pin = w.CertSHA256
-		changed = true
-	}
-	if changed {
-		_ = saveConfig(path, cfg)
-	}
-	markRegistered(path)
-	log.Printf("已连接 NAS（VPS #%d %s）", w.VPSID, w.Name)
-
-	a := &agent{cfg: cfg, cl: cl, conn: conn, tasks: map[int64]*task{}, done: make(chan error, 1)}
-	go a.readLoop()
-	// 断联重连后把仍在录制的任务重新上报给 NAS
-	go func() {
-		time.Sleep(500 * time.Millisecond)
-		a.mu.Lock()
-		ids := make([]int64, 0, len(a.tasks))
-		for id := range a.tasks {
-			ids = append(ids, id)
-		}
-		a.mu.Unlock()
-		for _, id := range ids {
-			a.state(id, "recording", "断联重连")
-		}
-	}()
-
-	col := &sysstat.Collector{}
-	ticker := time.NewTicker(10 * time.Second)
-	defer ticker.Stop()
+func (a *agent) controlLoop() {
 	for {
-		select {
-		case err := <-a.done:
-			return fmt.Errorf("控制通道断开：%v", err)
-		case <-ticker.C:
-			s := col.Sample()
-			hb := protocol.Heartbeat{
-				TS: time.Now().Unix(), CPU: s.CPU, Mem: s.Mem,
-				DiskFree: s.DiskFree, DiskTotal: s.DiskTotal,
-				Tasks: a.taskCount(), UpBps: s.UpBps, DownBps: s.DownBps,
-			}
-			if err := a.write(protocol.TypeHeartbeat, hb); err != nil {
-				return fmt.Errorf("发送心跳失败：%v", err)
-			}
+		cfg := a.config()
+		conn, w, err := dialControl(&cfg, "")
+		if err != nil {
+			log.Printf("控制通道连接失败：%v（3 秒后重试）", err)
+			time.Sleep(3 * time.Second)
+			continue
 		}
+		changed := false
+		if w.Obfs != "" && w.Obfs != cfg.Obfs {
+			cfg.Obfs = w.Obfs
+			changed = true
+		}
+		if w.CertSHA256 != "" && w.CertSHA256 != cfg.Pin {
+			cfg.Pin = w.CertSHA256
+			changed = true
+		}
+		if changed {
+			a.applyConfig(cfg)
+			_ = saveConfig(a.cfgPath, &cfg)
+			// 证书或混淆变化后，回传通道需要用新配置重连。
+			a.restartData()
+		}
+		markRegistered(a.cfgPath)
+		a.setControl(conn)
+		log.Printf("已连接 NAS（VPS #%d %s）", w.VPSID, w.Name)
+		// 断联重连后把仍在录制的任务重新上报给 NAS。
+		a.reportTasks()
+		err = a.serveControl(conn)
+		a.setControl(nil)
+		_ = conn.Close()
+		log.Printf("控制通道断开：%v（3 秒后重连）", err)
+		time.Sleep(3 * time.Second)
 	}
+}
+
+func dialControl(cfg *Config, token string) (net.Conn, *protocol.Welcome, error) {
+	var lastErr error
+	for _, h := range cfg.Hosts {
+		h = strings.TrimSpace(h)
+		if h == "" {
+			continue
+		}
+		addr := net.JoinHostPort(h, strconv.Itoa(cfg.Port))
+		raw, err := net.DialTimeout("tcp", addr, 10*time.Second)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		if tc, ok := raw.(*net.TCPConn); ok {
+			_ = tc.SetKeepAlive(true)
+			_ = tc.SetKeepAlivePeriod(30 * time.Second)
+		}
+		conn := tls.Client(raw, &tls.Config{
+			ServerName:            "liverecsync",
+			InsecureSkipVerify:    true,
+			VerifyPeerCertificate: verifier(cfg.Pin),
+			MinVersion:            tls.VersionTLS13,
+		})
+		_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
+		if err := conn.Handshake(); err != nil {
+			_ = raw.Close()
+			lastErr = fmt.Errorf("%s 握手失败：%v", h, err)
+			continue
+		}
+		hello := protocol.Hello{Version: version, Arch: runtime.GOARCH, Hostname: hostname()}
+		if token != "" {
+			hello.Token = token
+		} else {
+			hello.VPSID = cfg.VPSID
+			hello.Password = cfg.Password
+		}
+		if err := protocol.Write(conn, protocol.TypeHello, hello); err != nil {
+			_ = raw.Close()
+			lastErr = err
+			continue
+		}
+		w, err := readWelcome(conn)
+		if err != nil {
+			_ = raw.Close()
+			lastErr = fmt.Errorf("%s：%v", h, err)
+			continue
+		}
+		_ = conn.SetDeadline(time.Time{})
+		return conn, w, nil
+	}
+	if lastErr == nil {
+		lastErr = fmt.Errorf("没有可用线路")
+	}
+	return nil, nil, lastErr
 }
 
 func readWelcome(conn net.Conn) (*protocol.Welcome, error) {
@@ -246,7 +356,101 @@ func readWelcome(conn net.Conn) (*protocol.Welcome, error) {
 	return &w, nil
 }
 
-func connect(cfg *Config, auth string) (client.Client, string, error) {
+func (a *agent) serveControl(c net.Conn) error {
+	done := make(chan error, 1)
+	go func() {
+		for {
+			typ, payload, err := protocol.Read(c)
+			if err != nil {
+				done <- err
+				return
+			}
+			switch typ {
+			case protocol.TypeTaskAssign:
+				var as protocol.TaskAssign
+				if json.Unmarshal(payload, &as) == nil {
+					go a.startTask(as)
+				}
+			case protocol.TypeTaskStop:
+				var st protocol.TaskStop
+				if json.Unmarshal(payload, &st) == nil {
+					go a.stopTask(st.TaskID)
+				}
+			}
+		}
+	}()
+
+	col := &sysstat.Collector{}
+	ticker := time.NewTicker(10 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case err := <-done:
+			return err
+		case <-ticker.C:
+			s := col.Sample()
+			dataOK := a.dataClient() != nil
+			hb := protocol.Heartbeat{
+				TS: time.Now().Unix(), CPU: s.CPU, Mem: s.Mem,
+				DiskFree: s.DiskFree, DiskTotal: s.DiskTotal,
+				Tasks: a.taskCount(), UpBps: s.UpBps, DownBps: s.DownBps,
+				DataOK: &dataOK,
+			}
+			if err := a.write(protocol.TypeHeartbeat, hb); err != nil {
+				return fmt.Errorf("发送心跳失败：%v", err)
+			}
+		}
+	}
+}
+
+func (a *agent) reportTasks() {
+	time.Sleep(500 * time.Millisecond)
+	a.tasksMu.Lock()
+	ids := make([]int64, 0, len(a.tasks))
+	for id := range a.tasks {
+		ids = append(ids, id)
+	}
+	a.tasksMu.Unlock()
+	for _, id := range ids {
+		a.state(id, "recording", "断联重连")
+	}
+}
+
+// ---------- data channel (Hysteria over UDP) ----------
+
+func (a *agent) dataLoop() {
+	for {
+		cfg := a.config()
+		cl, err := dialData(&cfg)
+		if err != nil {
+			log.Printf("回传通道连接失败：%v（3 秒后重试）", err)
+			a.setData(nil)
+			time.Sleep(3 * time.Second)
+			continue
+		}
+		a.setData(cl)
+		log.Printf("回传通道已连接")
+
+		target := cfg.Control
+		if target == "" {
+			target = dataTarget
+		}
+		for {
+			time.Sleep(15 * time.Second)
+			probe, err := cl.TCP(target)
+			if err != nil {
+				log.Printf("回传通道中断：%v", err)
+				break
+			}
+			_ = probe.Close()
+		}
+		a.setData(nil)
+		_ = cl.Close()
+		time.Sleep(3 * time.Second)
+	}
+}
+
+func dialData(cfg *Config) (client.Client, error) {
 	var lastErr error
 	for _, h := range cfg.Hosts {
 		h = strings.TrimSpace(h)
@@ -260,7 +464,7 @@ func connect(cfg *Config, auth string) (client.Client, string, error) {
 		}
 		cl, _, err := client.NewClient(&client.Config{
 			ServerAddr: addr,
-			Auth:       auth,
+			Auth:       cfg.Password,
 			TLSConfig: client.TLSConfig{
 				ServerName:            "liverecsync",
 				InsecureSkipVerify:    true,
@@ -270,14 +474,14 @@ func connect(cfg *Config, auth string) (client.Client, string, error) {
 			ConnFactory: &obfsFactory{psk: []byte(cfg.Obfs)},
 		})
 		if err == nil {
-			return cl, h, nil
+			return cl, nil
 		}
 		lastErr = err
 	}
 	if lastErr == nil {
 		lastErr = fmt.Errorf("没有可用线路")
 	}
-	return nil, "", lastErr
+	return nil, lastErr
 }
 
 func verifier(pin string) func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
@@ -309,63 +513,12 @@ func (f *obfsFactory) New(addr net.Addr) (net.PacketConn, error) {
 	return obfs.WrapPacketConnSalamander(c, f.psk)
 }
 
-func hostname() string {
-	h, err := os.Hostname()
-	if err != nil {
-		return ""
-	}
-	return h
-}
-
-func markRegistered(configPath string) {
-	dir := filepath.Dir(configPath)
-	_ = os.WriteFile(filepath.Join(dir, "registered"), []byte(time.Now().Format(time.RFC3339)+"\n"), 0o644)
-}
-
 // ---------- tasks ----------
 
-type agent struct {
-	cfg     *Config
-	cl      client.Client
-	conn    net.Conn
-	writeMu sync.Mutex
-	mu      sync.Mutex
-	tasks   map[int64]*task
-	done    chan error
-}
-
-func (a *agent) write(typ byte, v any) error {
-	a.writeMu.Lock()
-	defer a.writeMu.Unlock()
-	return protocol.Write(a.conn, typ, v)
-}
-
 func (a *agent) taskCount() int {
-	a.mu.Lock()
-	defer a.mu.Unlock()
+	a.tasksMu.Lock()
+	defer a.tasksMu.Unlock()
 	return len(a.tasks)
-}
-
-func (a *agent) readLoop() {
-	for {
-		typ, payload, err := protocol.Read(a.conn)
-		if err != nil {
-			a.done <- err
-			return
-		}
-		switch typ {
-		case protocol.TypeTaskAssign:
-			var as protocol.TaskAssign
-			if json.Unmarshal(payload, &as) == nil {
-				go a.startTask(as)
-			}
-		case protocol.TypeTaskStop:
-			var st protocol.TaskStop
-			if json.Unmarshal(payload, &st) == nil {
-				go a.stopTask(st.TaskID)
-			}
-		}
-	}
 }
 
 func (a *agent) startTask(as protocol.TaskAssign) {
@@ -377,16 +530,16 @@ func (a *agent) startTask(as protocol.TaskAssign) {
 	}
 	_ = os.Remove(filepath.Join(dir, "segments.csv"))
 	t := &task{a: a, as: as, dir: dir, list: filepath.Join(dir, "segments.csv"), processed: map[string]bool{}, stopCh: make(chan struct{})}
-	a.mu.Lock()
+	a.tasksMu.Lock()
 	a.tasks[as.TaskID] = t
-	a.mu.Unlock()
+	a.tasksMu.Unlock()
 	go t.run(as.URL, as.Headers, as.UA)
 }
 
 func (a *agent) stopTask(taskID int64) {
-	a.mu.Lock()
+	a.tasksMu.Lock()
 	t := a.tasks[taskID]
-	a.mu.Unlock()
+	a.tasksMu.Unlock()
 	if t == nil {
 		return
 	}
@@ -394,9 +547,9 @@ func (a *agent) stopTask(taskID int64) {
 }
 
 func (a *agent) finishTask(taskID int64) {
-	a.mu.Lock()
+	a.tasksMu.Lock()
 	delete(a.tasks, taskID)
-	a.mu.Unlock()
+	a.tasksMu.Unlock()
 }
 
 func (a *agent) state(taskID int64, state, detail string) {
@@ -486,6 +639,8 @@ func (t *task) run(streamURL string, headers map[string]string, ua string) {
 	go func() { exited <- cmd.Wait() }()
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
+	stopCh := t.stopCh
+	var killCh <-chan time.Time
 	for {
 		select {
 		case err := <-exited:
@@ -501,9 +656,18 @@ func (t *task) run(streamURL string, headers map[string]string, ua string) {
 			}
 			t.a.finishTask(t.as.TaskID)
 			return
-		case <-t.stopCh:
+		case <-stopCh:
+			// 只处理一次，避免关闭的通道反复触发。
+			stopCh = nil
 			if t.cmd != nil && t.cmd.Process != nil {
 				_ = t.cmd.Process.Signal(os.Interrupt)
+			}
+			// ffmpeg 忽略 SIGINT 时兜底强杀，保证任务能真正停下。
+			killCh = time.After(10 * time.Second)
+		case <-killCh:
+			killCh = nil
+			if t.cmd != nil && t.cmd.Process != nil {
+				_ = t.cmd.Process.Kill()
 			}
 		case <-ticker.C:
 			t.scan()
@@ -578,6 +742,10 @@ func seqOf(name string) int {
 }
 
 func (t *task) upload(path string, seq int, dur float64) error {
+	cl := t.a.dataClient()
+	if cl == nil {
+		return fmt.Errorf("回传通道未连接")
+	}
 	f, err := os.Open(path)
 	if err != nil {
 		return err
@@ -593,7 +761,7 @@ func (t *task) upload(path string, seq int, dur float64) error {
 		return err
 	}
 
-	conn, err := t.a.cl.TCP(t.a.cfg.Control)
+	conn, err := cl.TCP(t.a.dataTarget())
 	if err != nil {
 		return fmt.Errorf("打开上传通道失败：%v", err)
 	}
@@ -602,7 +770,7 @@ func (t *task) upload(path string, seq int, dur float64) error {
 
 	sliceID := randHex(16)
 	begin := protocol.SliceBegin{
-		SliceID: sliceID, VPSID: t.a.cfg.VPSID, SessionID: t.as.SessionID, TaskID: t.as.TaskID,
+		SliceID: sliceID, VPSID: t.a.config().VPSID, SessionID: t.as.SessionID, TaskID: t.as.TaskID,
 		Seq: seq, Size: size, SHA256: sum, Duration: dur,
 		RoomKey: t.as.RoomKey, Platform: t.as.Platform, AnchorName: t.as.AnchorName,
 	}

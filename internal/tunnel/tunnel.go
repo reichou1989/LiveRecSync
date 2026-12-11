@@ -56,6 +56,9 @@ type Stats struct {
 	Tasks     int     `json:"tasks"`
 	UpBps     int64   `json:"up_bps"`
 	DownBps   int64   `json:"down_bps"`
+	DataOK    bool    `json:"data_ok"`
+	DataKnown bool    `json:"data_known"`
+	DataOKAt  int64   `json:"data_ok_at"`
 	At        int64   `json:"at"`
 }
 
@@ -63,19 +66,26 @@ type Server struct {
 	cfg Config
 	srv server.Server
 	pc  net.PacketConn
+	ln  net.Listener
 	fp  string
 	psk string
 
 	mu     sync.Mutex
 	stats  map[int64]Stats
 	online map[int64]time.Time
+	ctrl   map[int64]net.Conn
+
+	tcpSem chan struct{}
 }
 
 func New(cfg Config) *Server {
 	if cfg.Logf == nil {
 		cfg.Logf = func(string, ...any) {}
 	}
-	return &Server{cfg: cfg, stats: map[int64]Stats{}, online: map[int64]time.Time{}}
+	return &Server{
+		cfg: cfg, stats: map[int64]Stats{}, online: map[int64]time.Time{},
+		ctrl: map[int64]net.Conn{}, tcpSem: make(chan struct{}, 128),
+	}
 }
 
 func (s *Server) Fingerprint() string { return s.fp }
@@ -107,20 +117,35 @@ func (s *Server) Start() error {
 	}
 	s.psk = psk
 
+	settings := s.cfg.Settings()
+
+	// TCP 控制通道：与 UDP 回传同号端口，TLS + 证书固定。
+	tcpLn, err := tls.Listen("tcp", fmt.Sprintf(":%d", settings.UDPPort), &tls.Config{
+		Certificates: []tls.Certificate{cert},
+		MinVersion:   tls.VersionTLS13,
+	})
+	if err != nil {
+		return fmt.Errorf("TCP 端口 %d 监听失败：%v", settings.UDPPort, err)
+	}
+	s.ln = tcpLn
+	go s.acceptTCP(tcpLn)
+
 	ln, err := net.Listen("tcp", s.cfg.ControlAddr)
 	if err != nil {
+		_ = tcpLn.Close()
 		return fmt.Errorf("控制端口监听失败：%v", err)
 	}
 	go s.acceptControl(ln)
 
-	settings := s.cfg.Settings()
 	pc, err := net.ListenPacket("udp", fmt.Sprintf(":%d", settings.UDPPort))
 	if err != nil {
+		_ = tcpLn.Close()
 		return fmt.Errorf("UDP %d 监听失败：%v", settings.UDPPort, err)
 	}
 	wrapped, err := obfs.WrapPacketConnSalamander(pc, []byte(psk))
 	if err != nil {
 		_ = pc.Close()
+		_ = tcpLn.Close()
 		return err
 	}
 	s.pc = wrapped
@@ -134,6 +159,7 @@ func (s *Server) Start() error {
 	})
 	if err != nil {
 		_ = wrapped.Close()
+		_ = tcpLn.Close()
 		return err
 	}
 	s.srv = srv
@@ -142,11 +168,14 @@ func (s *Server) Start() error {
 			s.cfg.Logf("tunnel serve: %v", err)
 		}
 	}()
-	s.cfg.Logf("tunnel started on udp %d (control %s)", settings.UDPPort, s.cfg.ControlAddr)
+	s.cfg.Logf("tunnel started on tcp+udp %d (control %s)", settings.UDPPort, s.cfg.ControlAddr)
 	return nil
 }
 
 func (s *Server) Stop() {
+	if s.ln != nil {
+		_ = s.ln.Close()
+	}
 	if s.srv != nil {
 		_ = s.srv.Close()
 	}
@@ -215,6 +244,47 @@ func (s *Server) acceptControl(ln net.Listener) {
 	}
 }
 
+// acceptTCP accepts TCP control connections (TLS handshake happens in
+// handleTCP). A semaphore bounds the number of concurrent handshakes so a
+// public port cannot be trivially exhausted.
+func (s *Server) acceptTCP(ln net.Listener) {
+	for {
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		select {
+		case s.tcpSem <- struct{}{}:
+		default:
+			_ = c.Close()
+			continue
+		}
+		go func(c net.Conn) {
+			defer func() { <-s.tcpSem }()
+			s.handleTCP(c)
+		}(c)
+	}
+}
+
+func (s *Server) handleTCP(c net.Conn) {
+	defer c.Close()
+	_ = c.SetDeadline(time.Now().Add(10 * time.Second))
+	if tc, ok := c.(*tls.Conn); ok {
+		if err := tc.Handshake(); err != nil {
+			return
+		}
+	}
+	typ, payload, err := protocol.Read(c)
+	if err != nil {
+		return
+	}
+	_ = c.SetDeadline(time.Time{})
+	if typ != protocol.TypeHello {
+		return
+	}
+	s.handleControl(c, payload)
+}
+
 func (s *Server) routeConn(c net.Conn) {
 	_ = c.SetReadDeadline(time.Now().Add(30 * time.Second))
 	typ, payload, err := protocol.Read(c)
@@ -248,12 +318,30 @@ func (s *Server) handleControl(c net.Conn, helloPayload []byte) {
 	s.cfg.Store.TouchVPS(vpsID, "online", hello.Version, hello.Arch, hello.Hostname)
 	s.mu.Lock()
 	s.online[vpsID] = time.Now()
+	old := s.ctrl[vpsID]
+	s.ctrl[vpsID] = c
 	s.mu.Unlock()
+	// 新连接顶掉旧连接；旧连接关闭时不会影响新连接的登记。
+	if old != nil && old != c {
+		_ = old.Close()
+	}
 	defer func() {
+		s.mu.Lock()
+		current := s.ctrl[vpsID] == c
+		if current {
+			delete(s.ctrl, vpsID)
+		}
+		s.mu.Unlock()
+		if !current {
+			return
+		}
 		s.cfg.Store.MarkVPSOffline(vpsID)
 		s.mu.Lock()
 		delete(s.online, vpsID)
 		s.mu.Unlock()
+		if s.cfg.OnClose != nil {
+			s.cfg.OnClose(vpsID)
+		}
 		s.cfg.Logf("vps %d disconnected", vpsID)
 	}()
 
@@ -278,11 +366,6 @@ func (s *Server) handleControl(c net.Conn, helloPayload []byte) {
 	if s.cfg.OnReady != nil {
 		s.cfg.OnReady(vpsID, c)
 	}
-	defer func() {
-		if s.cfg.OnClose != nil {
-			s.cfg.OnClose(vpsID)
-		}
-	}()
 
 	_ = c.SetDeadline(time.Time{})
 	for {
@@ -294,13 +377,22 @@ func (s *Server) handleControl(c net.Conn, helloPayload []byte) {
 		case protocol.TypeHeartbeat:
 			var hb protocol.Heartbeat
 			if json.Unmarshal(payload, &hb) == nil {
+				now := time.Now()
 				s.mu.Lock()
+				prev, had := s.stats[vpsID]
+				dataKnown := hb.DataOK != nil
+				dataOK := dataKnown && *hb.DataOK
+				okAt := prev.DataOKAt
+				if !had || !prev.DataKnown || !dataKnown || dataOK || okAt == 0 {
+					okAt = now.Unix()
+				}
 				s.stats[vpsID] = Stats{CPU: hb.CPU, Mem: hb.Mem, DiskFree: hb.DiskFree, DiskTotal: hb.DiskTotal,
-					Tasks: hb.Tasks, UpBps: hb.UpBps, DownBps: hb.DownBps, At: time.Now().Unix()}
-				s.online[vpsID] = time.Now()
+					Tasks: hb.Tasks, UpBps: hb.UpBps, DownBps: hb.DownBps,
+					DataOK: dataOK, DataKnown: dataKnown, DataOKAt: okAt, At: now.Unix()}
+				s.online[vpsID] = now
 				s.mu.Unlock()
 				s.cfg.Store.TouchVPS(vpsID, "online", "", "", "")
-				_ = protocol.Write(c, protocol.TypeHBAck, protocol.Ack{TS: time.Now().Unix()})
+				_ = protocol.Write(c, protocol.TypeHBAck, protocol.Ack{TS: now.Unix()})
 			}
 		default:
 			if s.cfg.OnFrame != nil {
