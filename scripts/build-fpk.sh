@@ -9,8 +9,21 @@ TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
 export PATH="${HOME}/.cargo/bin:${PATH}"
 VERSION="$(awk -F'=' '/^version[[:space:]]*=/{gsub(/[[:space:]]/,"",$2); print $2; exit}' fpk/manifest)"
 APPNAME="$(awk -F'=' '/^appname[[:space:]]*=/{gsub(/[[:space:]]/,"",$2); print $2; exit}' fpk/manifest)"
+OS_MIN_VERSION="$(awk -F'=' '/^os_min_version[[:space:]]*=/{gsub(/[[:space:]]/,"",$2); print $2; exit}' fpk/manifest)"
+# The app uses the unified gateway (>= 1.1.3100) and fnOS Open API file
+# interfaces trim.file.userAccess / trim.file.userAcl / trim.file.path (>= 1.2.0401).
+REQUIRED_OS_MIN_VERSION="1.2.0401"
 SIGN_CERT="${SIGN_CERT:-$ROOT/signing/developer.crt}"
 SIGN_KEY="${SIGN_KEY:-$ROOT/signing/developer.key}"
+
+if [ -z "$OS_MIN_VERSION" ]; then
+    echo "ERROR: fpk/manifest must declare os_min_version (>= ${REQUIRED_OS_MIN_VERSION})" >&2
+    exit 1
+fi
+if [ "$(printf '%s\n%s\n' "$REQUIRED_OS_MIN_VERSION" "$OS_MIN_VERSION" | sort -V | head -n 1)" != "$REQUIRED_OS_MIN_VERSION" ]; then
+    echo "ERROR: os_min_version=${OS_MIN_VERSION} is lower than required ${REQUIRED_OS_MIN_VERSION}" >&2
+    exit 1
+fi
 
 if [ ! -f "$SIGN_CERT" ]; then
     echo "ERROR: Developer certificate is missing: $SIGN_CERT" >&2

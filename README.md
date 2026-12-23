@@ -4,8 +4,9 @@
 
 - **开发者**：REi
 - **项目地址**：<https://github.com/reichou1989/LiveRecSync>
-- **当前版本**：1.1.2
+- **当前版本**：1.1.3
 - **应用包名**：`liverecsync`
+- **最低系统版本**：fnOS `1.2.0401`（统一网关及开放文件接口要求，已在 FPK manifest 声明 `os_min_version`）
 - **许可**：[MIT](LICENSE)
 
 ---
@@ -87,7 +88,7 @@
 | **PandaTV** | 公开房间与带密码房间解析、录制、封面、代理 | 已实测公开直播间录制为 H.264 1080p + AAC 的可播放 MP4，`ffprobe` 校验通过；需成人验证的房间返回 `auth_required` 且不启动录制；离线状态识别正常。 |
 | **哔哩哔哩** | 房间号/链接解析、多画质、Cookie、录制、封面、代理 | 已实测 HEVC 1080p 与 H.264 720p 两路真实录制，MP4 含视频 + AAC 并通过 `ffprobe` 校验；AV1 等不兼容直拷的流会回退到 AVC/HEVC HLS 或 FLV。最高画质及受限房间需要登录 Cookie，未使用真实账号做全面验证。 |
 | **抖音** | 网页直播间解析、`a_bogus` 原生 Rust 签名、录制 | 签名算法与离线一致性、解析及错误分类已验证；真实候选房间可正确解析并识别未开播。**尚未完成真实开播录制验证**，线上风控可能要求有效 Cookie，仅支持 `live.douyin.com/{web_rid}` 网页直播间。 |
-| **飞牛 FNOS（x86_64）** | 原生 FPK 安装/启停/卸载、统一网关鉴权、微应用、目录选择器、共享目录与自定义目录录制 | 已在 x86_64 飞牛 FNOS 环境完成签名 FPK 安装、运行、网关访问、目录授权与真实录制验证。ARM64 未验证。 |
+| **飞牛 FNOS（x86_64）** | 最低 fnOS `1.2.0401`；原生 FPK 安装/启停/卸载、统一网关鉴权、微应用、目录选择器、共享目录与自定义目录录制 | 已在 x86_64 飞牛 FNOS 环境完成签名 FPK 安装、运行、网关访问、目录授权与真实录制验证。ARM64 未验证。 |
 | **远程主机（Linux x86_64 + systemd）** | Agent、Hysteria 2、FFmpeg 组件安装/校验、配对、在线升级、远程录制/拉取/校验/合并 | Agent/Hysteria 部署、配对、健康检查、升级与端到端录制/拉取/合并流程已验证；公网线路的大流量吞吐、长时间分组合并及多主机规模稳定性取决于主机与网络条件，建议先小规模试运行。 |
 | **AI 标题翻译** | OpenAI 兼容 Chat Completions / Responses、多认证方式、代理、SSE/JSON、残留韩语二次翻译与润色 | 已在多种兼容模型与不同协议模式下验证；翻译速度与质量由用户配置的模型决定。部分推理模型遇到难译标题时可能长时间不返回，第一轮即超时仍会保留原文；建议选择响应稳定的模型并关注“AI 翻译日志”。 |
 
@@ -97,9 +98,9 @@
 
 ### 安装与打开
 
-1. 在飞牛 FNOS 应用中心手动安装 `liverecsync_1.1.0_x86.fpk`；也可在命令行安装：
+1. 在飞牛 FNOS（`1.2.0401` 及以上）应用中心手动安装 `liverecsync_1.1.3_x86.fpk`；也可在命令行安装：
    ```bash
-   sudo appcenter-cli install-fpk --volume 1 /path/to/liverecsync_1.1.0_x86.fpk
+   sudo appcenter-cli install-fpk --volume 1 /path/to/liverecsync_1.1.3_x86.fpk
    sudo appcenter-cli start liverecsync
    sudo appcenter-cli status liverecsync
    ```
