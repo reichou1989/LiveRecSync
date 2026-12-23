@@ -1,5 +1,5 @@
 appname               = liverecsync
-version               = 1.1.1
+version               = 1.1.2
 display_name          = 直播录传
 desc                  = 直播录传（LiveRecSync）是面向飞牛 FNOS 的直播录制应用：支持 SOOP、PandaTV、B站、抖音开播值守与本机录制，支持多台远程主机录制回传、Hysteria 2 加密隧道、分片校验与无损合并 MP4；提供封面缓存、平台账号/代理、AI 标题翻译（自定义模型、残留韩语二次翻译与独立翻译日志）、录像播放下载和日志排障。开发者：REi；项目地址：https://github.com/reichou1989/LiveRecSync
 platform              = x86
@@ -12,4 +12,4 @@ desktop_applaunchname = liverecsync.main
 ctl_stop              = true
 disable_authorization_path = false
 micro_app             = true
-changelog             = 1.1.1：修复旧版远程主机执行 install-agent.sh 升级时因系统缺少 xz 导致“解压 FFmpeg 失败”的问题：安装脚本自动安装 xz-utils/xz 解压依赖，Agent 新增 Python lzma 回退解压与明确的依赖提示。1.1.0 全部功能保持不变：本机与远程直播录制、Hysteria 2 隧道、分片校验与无损合并、AI 韩语标题翻译及残留二次翻译润色、独立 AI 翻译日志、封面与代理、飞牛应用中心正式介绍与更新说明。开发者：REi，GitHub：https://github.com/reichou1989/LiveRecSync
+changelog             = 1.1.2：降低多直播间值守触发平台风控的风险并修复下播状态。全局检测间隔默认调整为 300 秒（可在设置中调整，旧版默认 30 秒自动迁移一次）；新增全局“检测并发限制”默认 3，自动周期检测、手动“立即检测”、远程托管复查与重连前复查共用且不可绕过，FFmpeg 录制和媒体拉流不占用检测名额；本地与远程录制进行期间均停止周期性平台复查，远程任务结束后再复查并决定重连或下播；修复正常自然下播收尾后残留“停止中”标记导致卡片不显示“未开播”的问题。1.1.1 的 Agent 安装/解压修复及 1.1.0 全部功能保持不变。开发者：REi，GitHub：https://github.com/reichou1989/LiveRecSync

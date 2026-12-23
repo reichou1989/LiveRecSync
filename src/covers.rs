@@ -336,7 +336,12 @@ async fn extract_cover_for_room(state: &Arc<AppState>, room_id: u64) -> Result<(
         schedule_failure(state, room_id, generation).await;
         return Err("平台适配器未注册".into());
     };
-    let resolution = match resolver.resolve(&ctx, &room).await {
+    // Cover refresh resolves the live stream through the same platform APIs as detection;
+    // count it against the global detection limit, but never hold the slot during FFmpeg.
+    let resolution = match {
+        let _detection_permit = state.acquire_detection_permit().await;
+        resolver.resolve(&ctx, &room).await
+    } {
         Ok(res) => {
             state.apply_cookie_updates(&res.cookie_updates).await;
             res

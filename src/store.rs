@@ -29,13 +29,33 @@ impl Store {
 
     pub fn load_settings(&self) -> Settings {
         match fs::read_to_string(&self.paths.settings_file) {
-            Ok(raw) => match serde_json::from_str::<Settings>(&raw) {
-                Ok(s) => s,
-                Err(e) => {
-                    tracing::error!(error = %e, "settings.json 无法解析，使用默认设置");
-                    Settings::default()
+            Ok(raw) => {
+                // 1.1.2 introduced detection_concurrency. Older files therefore do not
+                // contain that key; they also persisted the old default poll interval (30s)
+                // on first launch. Migrate only that untouched old default once, when the
+                // new key is absent. Explicit custom intervals and later choices are kept.
+                let is_pre_concurrency_settings = serde_json::from_str::<serde_json::Value>(&raw)
+                    .ok()
+                    .and_then(|v| v.as_object().map(|obj| !obj.contains_key("detection_concurrency")))
+                    .unwrap_or(false);
+                match serde_json::from_str::<Settings>(&raw) {
+                    Ok(mut s) => {
+                        if is_pre_concurrency_settings {
+                            if s.poll_interval_secs == 30 {
+                                s.poll_interval_secs = 300;
+                            }
+                            if let Err(e) = self.save_settings(&s) {
+                                tracing::warn!(error = %e, "保存设置迁移结果失败");
+                            }
+                        }
+                        s
+                    }
+                    Err(e) => {
+                        tracing::error!(error = %e, "settings.json 无法解析，使用默认设置");
+                        Settings::default()
+                    }
                 }
-            },
+            }
             Err(_) => Settings::default(),
         }
     }
@@ -216,8 +236,49 @@ mod tests {
         let s = store.load_settings();
         assert_eq!(s.min_free_gb, 10.0);
         assert_eq!(s.segment_minutes, 60);
-        assert_eq!(s.poll_interval_secs, 30);
+        assert_eq!(s.poll_interval_secs, 300);
+        assert_eq!(s.detection_concurrency, 3);
         assert!(!s.keep_ts);
+        let _ = fs::remove_dir_all(paths.data_dir.parent().unwrap());
+    }
+
+    #[test]
+    fn old_default_poll_interval_is_migrated_once_to_global_defaults() {
+        let paths = test_paths();
+        let store = Store::load_or_create(paths.clone()).unwrap();
+        // Simulate a pre-1.1.2 settings.json: old key set still has the old default 30
+        // and the new detection_concurrency key is absent.
+        let mut legacy = serde_json::to_value(Settings::default()).unwrap();
+        legacy["poll_interval_secs"] = serde_json::json!(30);
+        legacy.as_object_mut().unwrap().remove("detection_concurrency");
+        fs::write(&paths.settings_file, serde_json::to_vec_pretty(&legacy).unwrap()).unwrap();
+
+        let migrated = store.load_settings();
+        assert_eq!(migrated.poll_interval_secs, 300);
+        assert_eq!(migrated.detection_concurrency, 3);
+        // The migrated file now carries detection_concurrency. Choosing 30 explicitly
+        // afterwards must survive the next restart unchanged.
+        let mut explicit = migrated.clone();
+        explicit.poll_interval_secs = 30;
+        store.save_settings(&explicit).unwrap();
+        let reloaded = store.load_settings();
+        assert_eq!(reloaded.poll_interval_secs, 30);
+        assert_eq!(reloaded.detection_concurrency, 3);
+        let _ = fs::remove_dir_all(paths.data_dir.parent().unwrap());
+    }
+
+    #[test]
+    fn custom_poll_interval_is_preserved_when_upgrading_settings() {
+        let paths = test_paths();
+        let store = Store::load_or_create(paths.clone()).unwrap();
+        let mut legacy = serde_json::to_value(Settings::default()).unwrap();
+        legacy["poll_interval_secs"] = serde_json::json!(120);
+        legacy.as_object_mut().unwrap().remove("detection_concurrency");
+        fs::write(&paths.settings_file, serde_json::to_vec_pretty(&legacy).unwrap()).unwrap();
+
+        let migrated = store.load_settings();
+        assert_eq!(migrated.poll_interval_secs, 120);
+        assert_eq!(migrated.detection_concurrency, 3);
         let _ = fs::remove_dir_all(paths.data_dir.parent().unwrap());
     }
 }

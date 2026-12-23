@@ -62,7 +62,13 @@ async fn test_platform(
         out["message"] = json!("平台适配器未注册");
         return out;
     };
-    match resolver.resolve(&ctx, &room).await {
+    // Proxy diagnostics use the real resolver; share the global detection limit so a
+    // user-triggered test cannot bypass the configured concurrency cap.
+    let resolved = {
+        let _detection_permit = state.acquire_detection_permit().await;
+        resolver.resolve(&ctx, &room).await
+    };
+    match resolved {
         Ok(resolution) => {
             if !resolution.anchor_name.trim().is_empty() {
                 out["room_name"] = json!(resolution.anchor_name);

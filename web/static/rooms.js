@@ -7,7 +7,10 @@ export function createRoomsUi(env) {
 
   function rawRoomStatus(r) {
     if (r.enabled === true && (r.remote_phase === "recording" || r.remote_recording === true)) return "recording";
-    if (r.stopping === true || r.status === "stopping" || r.remote_phase === "stopping" || r.remote_phase === "draining") {
+    // `status` / `remote_phase` are authoritative. The legacy `stopping` boolean
+    // alone must not mask a newer terminal state (for example an already finalized
+    // natural end followed by an `offline` platform result).
+    if (r.status === "stopping" || r.remote_phase === "stopping" || r.remote_phase === "draining") {
       return "stopping";
     }
     if (r.enabled === false) {

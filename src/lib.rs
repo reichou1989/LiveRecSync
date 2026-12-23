@@ -4,6 +4,7 @@ pub mod api;
 pub mod config;
 pub mod covers;
 pub mod crypto;
+pub mod detection;
 pub mod engine;
 pub mod error_meta;
 pub mod http_client;

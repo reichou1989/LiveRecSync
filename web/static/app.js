@@ -78,7 +78,8 @@ const DEFAULT_VALUES = {
   keep_ts: false,
   default_quality: "origin",
   min_free_gb: 10,
-  poll_interval_secs: 30,
+  poll_interval_secs: 300,
+  detection_concurrency: 3,
   stall_timeout_secs: 45,
   reconnect_base_secs: 2,
   reconnect_max_secs: 60,
@@ -114,7 +115,7 @@ const DEFAULT_VALUES = {
   log_keep_files: 3,
 };
 const VALUE_KEYS = [
-  "segment_minutes", "keep_ts", "default_quality", "min_free_gb", "poll_interval_secs",
+  "segment_minutes", "keep_ts", "default_quality", "min_free_gb", "poll_interval_secs", "detection_concurrency",
   "stall_timeout_secs", "reconnect_base_secs", "reconnect_max_secs", "stop_grace_secs", "recording_check_secs",
   "cover_refresh_minutes", "translate_enabled", "translate_api_mode", "translate_base_url", "translate_model",
   "translate_timeout_secs", "translate_auth_mode", "translate_temperature", "translate_max_tokens",
@@ -166,7 +167,11 @@ const VALUE_META = {
   },
   poll_interval_secs: {
     label: "检测间隔（秒）", code: "录制与存储 / poll_interval_secs", type: "int", min: 5, max: 3600, step: "1",
-    help: "未开播 / 空闲直播间的检测间隔秒数（实际会加少量随机抖动）。可填 5–3600。",
+    help: "所有平台未开播 / 空闲直播间的全局检测间隔秒数，默认 300 秒（实际会加少量随机抖动）。可填 5–3600；录制期间不进行周期性平台复查。",
+  },
+  detection_concurrency: {
+    label: "检测并发限制", code: "录制与存储 / detection_concurrency", type: "int", min: 1, max: 100, step: "1",
+    help: "所有平台开播检测的全局并发上限，默认 3。自动周期检测、手动“立即检测”、远程托管复查与重连前复查、封面刷新解析及代理诊断共用此上限，不可绕过；FFmpeg 录制和媒体拉流不占用检测名额。可填 1–100。",
   },
   stall_timeout_secs: {
     label: "卡流超时（秒）", code: "录制与存储 / stall_timeout_secs", type: "int", min: 10, max: 600, step: "1",
@@ -266,7 +271,7 @@ Object.assign(VALUE_META, {
 
 const SETTINGS_BOXES = [
   { title: "录制与分段", fields: ["segment_minutes", "keep_ts", "default_quality"] },
-  { title: "磁盘保护与检测", fields: ["min_free_gb", "poll_interval_secs", "stall_timeout_secs", "recording_check_secs"] },
+  { title: "磁盘保护与检测", fields: ["min_free_gb", "poll_interval_secs", "detection_concurrency", "stall_timeout_secs", "recording_check_secs"] },
   { title: "重连与停止", fields: ["reconnect_base_secs", "reconnect_max_secs", "stop_grace_secs"] },
 ];
 
@@ -2436,6 +2441,7 @@ function collectSettingsPayload() {
     ["segment_minutes", values.segment_minutes === 0 || (values.segment_minutes >= 1 && values.segment_minutes <= 1440), "分段时长只能为 0（不分段）或 1–1440 之间的整数"],
     ["min_free_gb", values.min_free_gb >= 0 && values.min_free_gb <= 100000, "磁盘保护阈值需在 0–100000 GB 之间"],
     ["poll_interval_secs", values.poll_interval_secs >= 5 && values.poll_interval_secs <= 3600, "检测间隔需在 5–3600 秒之间"],
+    ["detection_concurrency", values.detection_concurrency >= 1 && values.detection_concurrency <= 100, "检测并发限制需在 1–100 之间"],
     ["stall_timeout_secs", values.stall_timeout_secs >= 10 && values.stall_timeout_secs <= 600, "卡流超时需在 10–600 秒之间"],
     ["reconnect_base_secs", values.reconnect_base_secs >= 1 && values.reconnect_base_secs <= 60, "重连基础等待需在 1–60 秒之间"],
     ["reconnect_max_secs", values.reconnect_max_secs >= 1 && values.reconnect_max_secs <= 3600, "重连最大等待需在 1–3600 秒之间"],

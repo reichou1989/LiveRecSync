@@ -371,8 +371,12 @@ pub struct Settings {
     pub default_quality: Quality,
     /// Stop recording gracefully when free space on the recording volume drops below this value.
     pub min_free_gb: f64,
-    /// Interval for checking rooms that are offline or idle.
+    /// Global interval between checks for rooms that are offline or idle (all platforms).
     pub poll_interval_secs: u64,
+    /// Global maximum number of simultaneous live-room detections (all platforms).
+    /// Shared by periodic checks, manual "check now" requests and remote rechecks.
+    #[serde(default = "default_detection_concurrency")]
+    pub detection_concurrency: u64,
     /// If the current recording file does not grow for this many seconds, restart FFmpeg.
     pub stall_timeout_secs: u64,
     /// Reconnect backoff base and cap, in seconds.
@@ -475,6 +479,10 @@ fn default_proxy_platforms() -> Vec<Platform> {
     vec![Platform::Soop, Platform::Pandatv]
 }
 
+fn default_detection_concurrency() -> u64 {
+    3
+}
+
 fn default_translate_platforms() -> Vec<Platform> {
     vec![Platform::Soop, Platform::Pandatv]
 }
@@ -527,7 +535,8 @@ impl Default for Settings {
             keep_ts: false,
             default_quality: Quality::Origin,
             min_free_gb: 10.0,
-            poll_interval_secs: 30,
+            poll_interval_secs: 300,
+            detection_concurrency: default_detection_concurrency(),
             stall_timeout_secs: 45,
             reconnect_base_secs: 2,
             reconnect_max_secs: 60,

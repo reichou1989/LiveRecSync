@@ -462,8 +462,8 @@ impl RemoteManager {
                 prev_active_task = Some(attempt.task_id.clone());
                 excluded.clear();
                 // Keep the room runtime in sync with the actual remote task. This covers
-                // reattaching to a persisted session after an app restart/upgrade and the
-                // periodic light platform refresh inside this supervisor loop.
+                // reattaching to a persisted session after an app restart/upgrade; task
+                // health is tracked via the Agent, without polling the platform again.
                 state
                     .set_runtime(room.id, |rt| {
                         rt.status = RoomPhase::Recording.as_str().into();
@@ -488,28 +488,11 @@ impl RemoteManager {
                     self.trigger_local_fallback(&session_id, room.id, "host_offline").await;
                     return RemoteRoomOutcome::Fallback;
                 }
-                if last_platform_poll.elapsed() >= poll_delay {
-                    last_platform_poll = Instant::now();
-                    match state.resolve_room_once(&current_room).await {
-                        Ok(res) => {
-                            if !res.live {
-                                self.end_session(&session_id, "platform_offline").await;
-                                let _ = self.wait_session_finished(&session_id, Duration::from_secs(45)).await;
-                                return RemoteRoomOutcome::Handled;
-                            }
-                            if res.stream.is_some() {
-                                resolution = res;
-                            }
-                        }
-                        Err(e) => {
-                            state
-                                .set_runtime(room.id, |r| {
-                                    r.remote_error = Some(format!("检测直播状态暂时失败：{e}"));
-                                })
-                                .await;
-                        }
-                    }
-                }
+                // While a remote FFmpeg task is active, do not poll the platform for live
+                // status. This matches the local recording path: detection stops for the
+                // whole capture, and the next platform check happens only after the remote
+                // attempt has ended (see the forced refresh below), so a 300-second
+                // detection interval can never turn into periodic checks during recording.
                 let _ = &control.wake;
                 tokio::select! {
                     _ = tokio::time::sleep(Duration::from_millis(450)) => {}

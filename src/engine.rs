@@ -16,6 +16,7 @@ use tokio::task::JoinHandle;
 
 use crate::config::AppPaths;
 use crate::covers;
+use crate::detection::{DetectionGate, DetectionPermit};
 use crate::logging::append_room_log;
 use crate::models::*;
 use crate::openapi;
@@ -121,6 +122,9 @@ pub struct AppState {
     pub translations_in_progress: StdMutex<HashSet<u64>>,
     /// Global concurrency gate for automatic title translation (one request in flight).
     pub translation_gate: Arc<tokio::sync::Semaphore>,
+    /// Global concurrency gate for live-room detection. Shared by every platform,
+    /// periodic workers, manual "check now" and remote supervisors. Never held while recording.
+    pub(crate) detection_gate: Arc<DetectionGate>,
     pub remote: Arc<RemoteManager>,
     pub state_revision: AtomicU64,
 }
@@ -164,6 +168,7 @@ impl AppState {
         let recordings = store.load_recordings();
         let ffmpeg_health = check_ffmpeg(&paths).await;
         let threshold = gb_to_bytes(settings.min_free_gb);
+        let detection_limit = settings.detection_concurrency.max(1) as usize;
         let remote = RemoteManager::new(&paths).map_err(|e| anyhow::anyhow!(e))?;
         let state = Arc::new(Self {
             paths: paths.clone(),
@@ -190,6 +195,7 @@ impl AppState {
             cover_clear_generation: AtomicU64::new(0),
             translations_in_progress: StdMutex::new(HashSet::new()),
             translation_gate: Arc::new(tokio::sync::Semaphore::new(1)),
+            detection_gate: DetectionGate::new(detection_limit),
             remote,
             state_revision: AtomicU64::new(1),
         });
@@ -388,6 +394,12 @@ impl AppState {
         ResolveContext { http, credentials, quality }
     }
 
+    /// Acquire one slot in the global detection concurrency limit.
+    /// Manual checks are ordinary worker wake-ups and therefore use this same gate.
+    pub(crate) async fn acquire_detection_permit(&self) -> DetectionPermit {
+        self.detection_gate.acquire().await
+    }
+
     /// Resolve metadata/live status and stream once, persisting cookie/meta updates.
     pub(crate) async fn resolve_room_once(self: &Arc<Self>, room: &Room) -> Result<RoomResolution, ResolveError> {
         let ctx = self.resolve_context(room.platform, room.quality).await;
@@ -395,7 +407,12 @@ impl AppState {
             .registry
             .get(room.platform)
             .ok_or_else(|| ResolveError::Unsupported("平台适配器未注册".into()))?;
-        let res = resolver.resolve(&ctx, room).await?;
+        // Remote rechecks/reconnect probes share the process-wide detection limit.
+        // The permit is scoped to the resolve call only; recording never holds it.
+        let res = {
+            let _detection_permit = self.acquire_detection_permit().await;
+            resolver.resolve(&ctx, room).await?
+        };
         self.apply_cookie_updates(&res.cookie_updates).await;
         self.update_room_meta(room.id, &res.anchor_name, &res.title, res.cover_url.as_deref()).await;
         crate::translate::maybe_schedule_translation(self, room.id).await;
@@ -957,6 +974,10 @@ impl AppState {
                     }
                     "min_free_gb" => new_settings.min_free_gb = v.as_f64().ok_or_else(|| "磁盘保护阈值必须是数字".to_string())?,
                     "poll_interval_secs" => new_settings.poll_interval_secs = v.as_u64().ok_or_else(|| "检测间隔必须是整数".to_string())?,
+                    "detection_concurrency" => {
+                        new_settings.detection_concurrency =
+                            v.as_u64().ok_or_else(|| "检测并发限制必须是整数".to_string())?
+                    },
                     "stall_timeout_secs" => new_settings.stall_timeout_secs = v.as_u64().ok_or_else(|| "卡流超时必须是整数".to_string())?,
                     "reconnect_base_secs" => new_settings.reconnect_base_secs = v.as_u64().ok_or_else(|| "重连基础间隔必须是整数".to_string())?,
                     "reconnect_max_secs" => new_settings.reconnect_max_secs = v.as_u64().ok_or_else(|| "重连最大间隔必须是整数".to_string())?,
@@ -1169,12 +1190,14 @@ impl AppState {
         self.store.save_settings(&new_settings).map_err(|e| format!("保存设置失败：{e}"))?;
         self.store.save_secret_map(&new_secrets).map_err(|e| format!("保存敏感配置失败：{e}"))?;
         let new_threshold = gb_to_bytes(new_settings.min_free_gb);
+        let new_detection_limit = new_settings.detection_concurrency as usize;
         *self.settings.write().await = new_settings;
         *self.secrets.write().await = new_secrets;
         *self.credentials.write().await = new_creds;
         *self.http_direct.write().await = new_direct;
         *self.http_platform_proxy.write().await = new_proxy;
         self.disk_threshold_bytes.store(new_threshold, Ordering::SeqCst);
+        self.detection_gate.set_limit(new_detection_limit);
         self.bump_state_revision();
         if translation_config_changed || cover_interval_changed {
             let now = Utc::now().timestamp();
@@ -1590,6 +1613,9 @@ fn validate_settings(s: &Settings) -> Result<(), String> {
     if !(5..=3600).contains(&s.poll_interval_secs) {
         return Err("检测间隔必须在 5–3600 秒之间".into());
     }
+    if !(1..=100).contains(&s.detection_concurrency) {
+        return Err("检测并发限制必须在 1–100 之间".into());
+    }
     if !(10..=600).contains(&s.stall_timeout_secs) {
         return Err("卡流超时必须在 10–600 秒之间".into());
     }
@@ -1830,7 +1856,25 @@ async fn room_worker(state: Arc<AppState>, room_id: u64, control: Arc<RoomContro
                 continue;
             }
         };
-        let result = resolver.resolve(&ctx, &room).await;
+        // Every room worker — periodic, manual wake-up or one-shot disabled check — shares
+        // this single global gate across all platforms. The permit covers only resolution;
+        // dropping it before recording ensures FFmpeg never occupies a detection slot.
+        let result = {
+            let _detection_permit = state.acquire_detection_permit().await;
+            // The room may have been stopped, paused, disabled or deleted while queued.
+            if state.shutting_down.load(Ordering::SeqCst) {
+                break;
+            }
+            if state.paused.load(Ordering::SeqCst) {
+                continue;
+            }
+            let queued_room = state.rooms.read().await.iter().find(|r| r.id == room_id).cloned();
+            let Some(queued_room) = queued_room else { break };
+            if !queued_room.enabled && !one_shot_disabled {
+                continue;
+            }
+            resolver.resolve(&ctx, &queued_room).await
+        };
         // If the room was deleted or service is stopping while the request was in flight, stop here.
         if state.shutting_down.load(Ordering::SeqCst) {
             break;
@@ -2150,6 +2194,7 @@ async fn run_recording_session(
     state.save_recordings().await;
     state.set_runtime(room.id, |rt| {
         rt.status = RoomPhase::Recording.as_str().into();
+        rt.stopping = false;
         rt.is_live = true;
         rt.last_checked_at = Some(now);
         rt.last_error = None;
@@ -2272,6 +2317,11 @@ async fn run_recording_session(
     };
     let Some(mut rec) = rec.take() else {
         state.progress.lock().unwrap_or_else(|e| e.into_inner()).remove(&recording_id);
+        state.set_runtime(room.id, |rt| {
+            rt.stopping = false;
+            rt.recording_id = None;
+            rt.recording_started_at = None;
+        }).await;
         return;
     };
     rec.files = outcome.files.clone();
@@ -2323,50 +2373,17 @@ async fn run_recording_session(
         || state.disk_threshold_bytes.load(Ordering::Relaxed) > available_bytes(&active_root);
     let rec_error = rec.error.clone();
     state.set_runtime(room.id, |rt| {
-        rt.recording_id = None;
-        rt.recording_started_at = None;
-        rt.last_checked_at = Some(now2);
-        rt.next_check_at = None;
-        rt.disabled_badge_until = None;
-        rt.current_file = final_path.clone();
-        rt.last_error = None;
-        rt.error_code = None;
-        if paused || disabled {
-            rt.status = RoomPhase::Disabled.as_str().into();
-            rt.stopping = false;
-            rt.is_live = false;
-            rt.notice = if paused { Some("录制引擎已停止，请在概览页启动引擎".into()) } else { Some("已暂停该直播间的值守".into()) };
-        } else if storage_low {
-            rt.status = RoomPhase::StorageLow.as_str().into();
-            rt.stopping = false;
-            rt.last_error = Some("磁盘剩余空间低于保护阈值，已停止录制并等待空间恢复".into());
-            rt.error_code = Some("disk_low".into());
-            rt.notice = Some("磁盘保护已触发".into());
-        } else if rec.status == RecordingStatus::Failed {
-            rt.status = RoomPhase::Error.as_str().into();
-            rt.stopping = false;
-            rt.is_live = false;
-            rt.last_error = rec_error.clone().or_else(|| Some("录制收尾失败".into()));
-            rt.error_code = Some("recording_failed".into());
-            rt.retry_count = rt.retry_count.saturating_add(1);
-        } else if outcome.reason == StopReason::Stopped {
-            rt.status = RoomPhase::Live.as_str().into();
-            rt.stopping = false;
-            rt.is_live = true;
-            rt.notice = Some("录制已停止；本次开播不再自动录制".into());
-        } else if rec.status == RecordingStatus::Interrupted || outcome.reason == StopReason::StallDetected {
-            rt.status = RoomPhase::Reconnecting.as_str().into();
-            rt.stopping = false;
-            rt.is_live = true;
-            rt.last_error = rec_error.clone();
-            rt.error_code = Some("recording_interrupted".into());
-            rt.retry_count = rt.retry_count.saturating_add(1);
-            rt.notice = Some("录制中断，已保留可恢复片段，准备重连".into());
-        } else {
-            rt.status = RoomPhase::Live.as_str().into();
-            rt.is_live = true;
-            rt.notice = None;
-        }
+        apply_local_session_final_runtime(
+            rt,
+            now2,
+            final_path,
+            paused,
+            disabled,
+            storage_low,
+            rec.status,
+            rec_error,
+            outcome.reason,
+        );
     }).await;
 
     // Brief pause before re-checking/reconnecting, except for explicit stop/pause/disable.
@@ -2376,6 +2393,66 @@ async fn run_recording_session(
         _ => settings.reconnect_base_secs + jitter(settings.reconnect_base_secs.max(1)),
     };
     wait_interruptible(control, &mut stop_rx.clone(), Duration::from_secs(delay)).await;
+}
+
+/// Commit the terminal runtime state of a local capture session.
+///
+/// `stopping` means "the recording is still being finalized", so it must be cleared
+/// on every exit from this function. In particular a normal broadcaster-ended session
+/// (`Natural` + exit code 0 + `Completed`) is not still stopping: the worker must be
+/// free to re-check the platform immediately and publish `offline` when it reports
+/// the room as not live.
+fn apply_local_session_final_runtime(
+    rt: &mut RoomRuntime,
+    now: i64,
+    final_path: Option<String>,
+    paused: bool,
+    disabled: bool,
+    storage_low: bool,
+    rec_status: RecordingStatus,
+    rec_error: Option<String>,
+    reason: StopReason,
+) {
+    rt.recording_id = None;
+    rt.recording_started_at = None;
+    rt.last_checked_at = Some(now);
+    rt.next_check_at = None;
+    rt.disabled_badge_until = None;
+    rt.current_file = final_path;
+    rt.last_error = None;
+    rt.error_code = None;
+    rt.stopping = false;
+    if paused || disabled {
+        rt.status = RoomPhase::Disabled.as_str().into();
+        rt.is_live = false;
+        rt.notice = if paused { Some("录制引擎已停止，请在概览页启动引擎".into()) } else { Some("已暂停该直播间的值守".into()) };
+    } else if storage_low {
+        rt.status = RoomPhase::StorageLow.as_str().into();
+        rt.last_error = Some("磁盘剩余空间低于保护阈值，已停止录制并等待空间恢复".into());
+        rt.error_code = Some("disk_low".into());
+        rt.notice = Some("磁盘保护已触发".into());
+    } else if rec_status == RecordingStatus::Failed {
+        rt.status = RoomPhase::Error.as_str().into();
+        rt.is_live = false;
+        rt.last_error = rec_error.clone().or_else(|| Some("录制收尾失败".into()));
+        rt.error_code = Some("recording_failed".into());
+        rt.retry_count = rt.retry_count.saturating_add(1);
+    } else if reason == StopReason::Stopped {
+        rt.status = RoomPhase::Live.as_str().into();
+        rt.is_live = true;
+        rt.notice = Some("录制已停止；本次开播不再自动录制".into());
+    } else if rec_status == RecordingStatus::Interrupted || reason == StopReason::StallDetected {
+        rt.status = RoomPhase::Reconnecting.as_str().into();
+        rt.is_live = true;
+        rt.last_error = rec_error.clone();
+        rt.error_code = Some("recording_interrupted".into());
+        rt.retry_count = rt.retry_count.saturating_add(1);
+        rt.notice = Some("录制中断，已保留可恢复片段，准备重连".into());
+    } else {
+        rt.status = RoomPhase::Live.as_str().into();
+        rt.is_live = true;
+        rt.notice = None;
+    }
 }
 
 #[cfg(test)]
@@ -2427,5 +2504,82 @@ mod tests {
         };
         normalize_disabled_runtime(true, &mut enabled_live, now + 1);
         assert_eq!(enabled_live.status, "live", "enabled rooms keep normal live status");
+    }
+
+    #[test]
+    fn natural_completed_session_clears_stopping_before_offline_recheck() {
+        let mut rt = RoomRuntime {
+            status: "stopping".into(),
+            stopping: true,
+            recording_id: Some("rec-1".into()),
+            recording_started_at: Some(100),
+            is_live: false,
+            ..Default::default()
+        };
+        // Normal broadcaster-ended broadcast: FFmpeg exits naturally with code 0 and
+        // finalization succeeds, so the recording is Completed.
+        apply_local_session_final_runtime(
+            &mut rt,
+            200,
+            Some("/recordings/live.mp4".into()),
+            false,
+            false,
+            false,
+            RecordingStatus::Completed,
+            None,
+            StopReason::Natural,
+        );
+        assert_eq!(rt.status, "live");
+        assert!(rt.is_live);
+        assert!(!rt.stopping, "a finalized natural end must not leave the room stuck in stopping");
+        assert!(rt.recording_id.is_none());
+        assert!(rt.recording_started_at.is_none());
+        assert_eq!(rt.current_file.as_deref(), Some("/recordings/live.mp4"));
+
+        // The following platform refresh publishes offline; no stale flag overrides it.
+        rt.status = RoomPhase::Offline.as_str().into();
+        rt.is_live = false;
+        rt.notice = None;
+        assert_eq!(rt.status, "offline");
+        assert!(!rt.stopping);
+    }
+
+    #[test]
+    fn terminal_session_outcomes_never_retain_stopping() {
+        let cases = [
+            // paused, disabled, storage_low, rec_status, reason
+            (true, false, false, RecordingStatus::Completed, StopReason::Stopped),
+            (false, true, false, RecordingStatus::Completed, StopReason::Stopped),
+            (false, false, true, RecordingStatus::Completed, StopReason::StorageLow),
+            (false, false, false, RecordingStatus::Failed, StopReason::Natural),
+            (false, false, false, RecordingStatus::Completed, StopReason::Stopped),
+            (false, false, false, RecordingStatus::Interrupted, StopReason::StallDetected),
+            (false, false, false, RecordingStatus::Completed, StopReason::Natural),
+        ];
+        for (paused, disabled, storage_low, status, reason) in cases {
+            let mut rt = RoomRuntime { status: "stopping".into(), stopping: true, ..Default::default() };
+            apply_local_session_final_runtime(
+                &mut rt, 1, None, paused, disabled, storage_low, status, None, reason,
+            );
+            assert!(!rt.stopping, "stopping retained for status={status:?} reason={reason:?}");
+        }
+    }
+
+    #[test]
+    fn detection_defaults_and_validation_are_global() {
+        let defaults = Settings::default();
+        assert_eq!(defaults.poll_interval_secs, 300);
+        assert_eq!(defaults.detection_concurrency, 3);
+        validate_settings(&defaults).unwrap();
+        for valid in [1, 3, 100] {
+            let mut s = defaults.clone();
+            s.detection_concurrency = valid;
+            validate_settings(&s).unwrap();
+        }
+        for invalid in [0, 101, u64::MAX] {
+            let mut s = defaults.clone();
+            s.detection_concurrency = invalid;
+            assert!(validate_settings(&s).is_err(), "detection_concurrency={invalid} must be rejected");
+        }
     }
 }
