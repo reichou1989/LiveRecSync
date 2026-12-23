@@ -1,0 +1,14 @@
+{
+  "data-share": {
+    "shares": [
+      {
+        "name": "liverecsync/recordings"
+      }
+    ]
+  },
+  "api-scope": [
+    "trim.file.userAccess",
+    "trim.file.userAcl",
+    "trim.file.path"
+  ]
+}

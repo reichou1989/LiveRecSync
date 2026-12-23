@@ -1,0 +1,6 @@
+#!/bin/bash
+# fnOS may stop the app before upgrading. Ensure no old process keeps writing.
+if [ -x "${TRIM_APPDEST:-/nonexistent}/../cmd/main" ]; then
+    "${TRIM_APPDEST}/../cmd/main" stop >/dev/null 2>&1 || true
+fi
+exit 0

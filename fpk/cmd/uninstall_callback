@@ -1,0 +1,3 @@
+#!/bin/bash
+# Deliberately keep user data (recordings, settings, encrypted secrets) on uninstall.
+exit 0

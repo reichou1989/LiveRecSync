@@ -1,0 +1,17 @@
+[Unit]
+Description=liverecsync Hysteria 2 server
+After=network-online.target liverecsync-net.service
+Wants=network-online.target liverecsync-net.service
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/liverecsync
+ExecStart=/opt/liverecsync/bin/hysteria server -c /opt/liverecsync/config/hysteria.yaml
+StandardOutput=append:/opt/liverecsync/logs/hysteria.log
+StandardError=append:/opt/liverecsync/logs/hysteria.log
+Restart=always
+RestartSec=2
+LimitNOFILE=1048576
+
+[Install]
+WantedBy=multi-user.target

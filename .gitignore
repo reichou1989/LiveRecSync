@@ -1,0 +1,31 @@
+# Build and packaging outputs
+/target/
+/var/
+/dist/
+/fpk/app/bin/
+/fpk/app/remote-assets/
+/assets/remote/
+*.log
+
+# Signing materials and developer secrets (never commit)
+/上架材料/
+/signing/
+/.dev-keys/
+*.pem
+*.key
+*.p12
+
+# Local development documents, integration tests, research and design notes
+/docs/
+/tests/
+/design/
+/reference/
+/tools/
+
+# Local-only development helpers and scratch files
+/scripts/vm-dev.js
+/scripts/remote-dev.js
+/scripts/lr-vm-ssh.js
+*.tmp.sh
+*.tmp.js
+*.tmp

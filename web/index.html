@@ -1,0 +1,257 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<title>直播录传</title>
+<script>
+/* 网关以 /app/liverecsync 或 /app/liverecsync/ 访问均可：动态补 <base>，
+   保证 static/ 与 api/ 等相对路径始终从应用根目录解析。 */
+(function () {
+  var p = location.pathname || "/";
+  if (p.charAt(p.length - 1) !== "/") {
+    var last = p.substring(p.lastIndexOf("/") + 1);
+    p = last.indexOf(".") >= 0 ? p.substring(0, p.lastIndexOf("/") + 1) : p + "/";
+  }
+  if (p.charAt(0) !== "/") p = "/" + p;
+  var base = document.createElement("base");
+  base.setAttribute("href", p.replace(/["<>]/g, ""));
+  document.head.appendChild(base);
+})();
+</script>
+<link rel="icon" type="image/png" href="static/app-icon.png">
+<link rel="stylesheet" href="static/style.css">
+</head>
+<body>
+<div class="app">
+  <header class="topbar">
+    <div class="brand">
+      <img src="static/app-icon.png" alt="直播录传" width="24" height="24">
+      <span class="brand-name">直播录传</span>
+      <span class="ver" id="appVersion"></span>
+    </div>
+    <nav class="tabs" aria-label="主导航">
+      <button class="tab active" type="button" data-view="home">概览</button>
+      <button class="tab" type="button" data-view="rooms">直播间</button>
+      <button class="tab" type="button" data-view="remote">远程主机</button>
+      <button class="tab" type="button" data-view="settings">设置</button>
+      <button class="tab" type="button" data-view="files">视频</button>
+      <button class="tab" type="button" data-view="logs">日志</button>
+    </nav>
+    <div class="spacer"></div>
+    <span class="pill" id="enginePill" role="status" aria-live="polite"><span class="dot"></span><span id="engineText">检测中…</span></span>
+    <button class="btn sm ghost" id="btnRefresh" type="button" title="刷新当前页面数据">刷新</button>
+  </header>
+
+  <main>
+    <!-- ===================== 概览 ===================== -->
+    <section class="view active" id="view-home" aria-label="概览">
+      <div id="alerts"></div>
+
+      <div class="grid cols-4">
+        <div class="card">
+          <h3>录制引擎</h3>
+          <div class="big" id="cEngineState">—</div>
+          <div class="sub" id="cEngineSub">正在读取服务状态…</div>
+          <div class="toolbar mt12 engine-actions">
+            <button class="btn sm" id="btnEngineStart" type="button" disabled>启动引擎</button>
+            <button class="btn sm ghost" id="btnEngineRestart" type="button" disabled>重启引擎</button>
+            <button class="btn sm ghost danger" id="btnEngineStop" type="button" disabled>停止引擎</button>
+          </div>
+        </div>
+        <div class="card">
+          <h3 id="cFfmpegTitle">FFmpeg</h3>
+          <div class="big" id="cFfmpegState">—</div>
+          <div class="sub" id="cFfmpegSub">正在读取 FFmpeg 状态…</div>
+        </div>
+        <div class="card">
+          <h3>剩余空间</h3>
+          <div class="big" id="cDiskState">—</div>
+          <div class="sub" id="cDiskSub">正在读取磁盘信息…</div>
+        </div>
+        <div class="card">
+          <h3>直播间</h3>
+          <div class="big" id="cRoomsState">—</div>
+          <div class="sub" id="cRoomsSub">正在读取直播间统计…</div>
+        </div>
+      </div>
+
+      <div class="grid cols-rec-history mt16">
+        <div class="card rec-panel">
+          <h3>正在录制</h3>
+          <div id="recordingList" class="list-scroll home-list"><div class="home-empty">正在读取录制状态…</div></div>
+          <div class="muted mt8" id="recordingHint" style="font-size:12.5px"></div>
+        </div>
+        <div class="card rec-panel">
+          <h3>历史录制</h3>
+          <div id="historyList" class="list-scroll home-list"><div class="home-empty">正在读取历史录制…</div></div>
+          <div class="muted mt8" id="historyHint" style="font-size:12.5px"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ===================== 直播间 ===================== -->
+    <section class="view" id="view-rooms" aria-label="直播间">
+      <div id="roomAlerts"></div>
+      <div class="card rooms-bar" id="roomsBar">
+        <h3>添加直播间</h3>
+        <div class="toolbar rooms-add">
+          <input id="newUrl" type="text" placeholder="粘贴一条直播间地址" aria-label="直播间地址" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" inputmode="url" enterkeyhint="done">
+          <select id="newQuality" title="录制画质" aria-label="录制画质">
+            <option value="origin">原画</option>
+            <option value="bluray">蓝光</option>
+            <option value="ultra">超清</option>
+            <option value="hd">高清</option>
+            <option value="sd">标清</option>
+            <option value="smooth">流畅</option>
+          </select>
+          <select id="newRecordMode" title="录制方式（添加后不可修改）" aria-label="录制方式">
+            <option value="local">本机录制</option>
+            <option value="remote">远程录制</option>
+          </select>
+          <input id="newAlias" type="text" placeholder="备注名（可选）" aria-label="备注名" autocomplete="off" maxlength="100">
+          <button class="btn" id="btnAddRoom" type="button">添加</button>
+        </div>
+        <div class="chips">
+          <span class="muted" style="font-size:12.5px">填入示例：</span>
+          <button class="chip" type="button" data-fill="https://live.douyin.com/" title="填入抖音示例域名，请补充房间号后添加">抖音</button>
+          <button class="chip" type="button" data-fill="https://live.bilibili.com/" title="填入 B站示例域名，请补充房间号后添加">B站</button>
+          <button class="chip" type="button" data-fill="https://play.sooplive.com/" title="填入 SOOP 示例域名，请补充主播 ID 后添加">SOOP</button>
+          <button class="chip" type="button" data-fill="https://www.pandalive.co.kr/play/" title="填入 PandaTV 示例域名，请补充主播 ID 后添加">PandaTV</button>
+        </div>
+        <div id="addResult" class="add-result" aria-live="polite"></div>
+        <div class="toolbar rooms-filter">
+          <span class="muted" style="font-size:12.5px">筛选：</span>
+          <select id="roomFilter" title="按运行状态筛选" aria-label="按运行状态筛选">
+            <option value="">全部状态</option>
+            <option value="recording">录制中</option>
+            <option value="live">开播未录制</option>
+            <option value="offline">未开播</option>
+            <option value="disabled">已暂停</option>
+            <option value="error">异常</option>
+          </select>
+          <select id="roomPlatform" title="按平台筛选" aria-label="按平台筛选">
+            <option value="">全部平台</option>
+          </select>
+          <select id="roomMode" title="按录制方式筛选" aria-label="按录制方式筛选">
+            <option value="">全部录制方式</option>
+            <option value="local">本机录制</option>
+            <option value="remote">远程录制</option>
+          </select>
+          <span class="fill"></span>
+          <span class="muted" id="roomCount" style="font-size:12.5px"></span>
+        </div>
+      </div>
+
+      <div class="card mt16 room-grid-card">
+        <div id="roomGrid" class="room-grid"></div>
+        <div class="empty" id="roomEmpty" style="display:none">还没有直播间，先在上方添加一个吧</div>
+      </div>
+      <p class="muted mt8" id="roomHint" style="font-size:12.5px">提示：一次只能添加一条直播间地址；录制方式在添加时选择，添加后不可修改，如需更改请删除后重新添加。状态每 3 秒自动刷新；画质、启用开关与操作按钮即时生效。</p>
+    </section>
+
+    <!-- ===================== 设置 ===================== -->
+    <section class="view" id="view-settings" aria-label="设置">
+      <div class="toolbar settings-bar">
+        <span class="muted settings-tip">修改后保存，设置即时生效；进行中的录制在下次分段开始时使用新参数。</span>
+        <span id="settingsDirtyHint" class="settings-dirty" hidden>有未保存的修改</span>
+        <div class="spacer"></div>
+        <button class="btn" id="btnSaveSettings" type="button" disabled>保存修改</button>
+      </div>
+      <div id="settingsError" class="alert bad" role="alert" hidden></div>
+      <div class="settings-layout">
+        <div class="subnav" id="settingsNav" role="tablist" aria-label="设置分组">
+          <button type="button" data-group="record" class="active" role="tab" aria-selected="true">录制与存储</button>
+          <button type="button" data-group="accounts" role="tab" aria-selected="false">平台账号</button>
+          <button type="button" data-group="proxy" role="tab" aria-selected="false">网络代理</button>
+          <button type="button" data-group="remote" role="tab" aria-selected="false">远程录制</button>
+          <button type="button" data-group="coverTitle" role="tab" aria-selected="false">封面与标题</button>
+          <button type="button" data-group="logs" role="tab" aria-selected="false">日志与诊断</button>
+          <button type="button" data-group="about" role="tab" aria-selected="false">关于</button>
+        </div>
+        <div class="card settings-card">
+          <div id="settingsForm"><div class="settings-box"><div class="empty">正在加载设置…</div></div></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ===================== 视频 ===================== -->
+    <section class="view" id="view-files" aria-label="视频">
+      <div class="toolbar files-toolbar">
+        <button class="btn ghost sm" id="btnFilesRefresh" type="button">刷新</button>
+        <span class="muted" id="filesMeta"></span>
+        <span class="muted mono" id="filesDisplayPath"></span>
+      </div>
+      <div class="crumbs" id="crumb" aria-label="当前目录"></div>
+      <div class="card files-card">
+        <div class="table-scroll">
+          <table>
+            <thead>
+              <tr><th style="min-width:150px">名称</th><th style="width:96px">大小</th><th style="width:150px">修改时间</th><th style="width:200px;text-align:right">操作</th></tr>
+            </thead>
+            <tbody id="fileTable"></tbody>
+          </table>
+        </div>
+        <div class="empty" id="fileEmpty" style="display:none">该目录下还没有文件</div>
+        <div class="empty file-error" id="fileError" style="display:none"></div>
+      </div>
+    </section>
+
+    <!-- ===================== 日志 ===================== -->
+    <section class="view" id="view-logs" aria-label="日志">
+      <div class="card">
+        <h3>运行日志</h3>
+        <div class="toolbar log-toolbar">
+          <button class="btn sm" id="btnLogAddPane" type="button" title="最多同时显示 4 个日志区域用于对比">添加对比区域</button>
+          <button class="btn sm ghost" id="btnLogRefreshAll" type="button">全部刷新</button>
+          <span class="muted" id="logAge"></span>
+          <span class="fill"></span>
+          <span class="muted log-auto" id="logAuto">每 5 秒自动刷新 · 最多 4 个区域</span>
+        </div>
+        <div class="log-panes" id="logPanes"></div>
+      </div>
+    </section>
+
+    <!-- ===================== 远程主机 ===================== -->
+    <section class="view" id="view-remote" aria-label="远程主机">
+      <div id="remoteAlerts"></div>
+      <div id="remoteOnboarding" hidden></div>
+      <div id="remoteMain">
+        <div class="card remote-head-card">
+          <div>
+            <h3 style="margin:0">远程主机</h3>
+            <div class="muted mt8" style="font-size:12.5px">管理 Hysteria 2 远程录制节点、部署 Agent、查看系统状态与任务。远程主机不绑定单个直播间，开播后按正在录制占比自动调度。</div>
+          </div>
+        </div>
+        <div class="grid cols-4 mt12" id="remoteTotals"></div>
+        <div id="remoteHostGrid" class="remote-host-grid mt16"></div>
+        <div id="remoteEmpty" class="card empty mt16" hidden>还没有远程主机。点击“添加远程主机”创建配置并下载部署包。</div>
+      </div>
+    </section>
+  </main>
+</div>
+
+<!-- 视频播放弹窗：仅播放 /api/videos 返回的文件，src 指向 api/content -->
+<div class="modal-mask" id="playerModal" hidden>
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="playerTitle">
+    <div class="modal-head">
+      <div class="modal-title" id="playerTitle">视频播放</div>
+      <button class="modal-x" id="playerClose" type="button" aria-label="关闭播放器" title="关闭">&times;</button>
+    </div>
+    <div class="player-warn" id="playerWarn" hidden></div>
+    <div class="player-wrap"><video id="playerVideo" controls autoplay playsinline preload="metadata"></video></div>
+    <div class="modal-foot">
+      <span class="muted player-name" id="playerName"></span>
+      <span class="fill"></span>
+      <a class="btn sm ghost" id="playerDownload" href="#" download>下载文件</a>
+    </div>
+  </div>
+</div>
+
+<div class="toast-wrap" id="toasts" aria-live="polite" aria-atomic="false"></div>
+<div id="lrModalRoot"></div>
+
+<script type="module" src="static/boot.js"></script>
+</body>
+</html>

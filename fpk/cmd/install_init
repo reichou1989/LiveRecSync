@@ -1,0 +1,3 @@
+#!/bin/bash
+# Nothing to prepare before files are installed. Kept idempotent.
+exit 0

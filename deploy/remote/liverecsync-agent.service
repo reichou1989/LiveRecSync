@@ -1,0 +1,17 @@
+[Unit]
+Description=liverecsync remote recording agent
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/liverecsync
+ExecStart=/opt/liverecsync/bin/liverecsync-agent serve
+StandardError=append:/opt/liverecsync/logs/agent.log
+KillMode=process
+Restart=always
+RestartSec=2
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

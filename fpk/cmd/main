@@ -1,0 +1,160 @@
+#!/bin/bash
+# liverecsync (直播录传) lifecycle entrypoint for fnOS.
+set -u
+
+APP_BIN="${TRIM_APPDEST}/bin/liverecsync"
+VAR_DIR="${TRIM_PKGVAR}"
+LOG_DIR="${VAR_DIR}/logs"
+LOG_FILE="${LOG_DIR}/launcher.log"
+PID_FILE="${VAR_DIR}/app.pid"
+SOCKET_PATH="${TRIM_APPDEST}/app.sock"
+
+mkdir -p "${VAR_DIR}" "${LOG_DIR}" 2>/dev/null || true
+
+log_msg() {
+    echo "$(date '+%Y-%m-%d %H:%M:%S') - $1" >> "${LOG_FILE}" 2>/dev/null || true
+}
+
+fail() {
+    local msg="$1"
+    log_msg "ERROR: ${msg}"
+    if [ -n "${TRIM_TEMP_LOGFILE:-}" ]; then
+        echo "${msg}" > "${TRIM_TEMP_LOGFILE}" 2>/dev/null || true
+    else
+        echo "${msg}" >&2
+    fi
+}
+
+read_pid() {
+    [ -r "${PID_FILE}" ] || return 1
+    head -n 1 "${PID_FILE}" 2>/dev/null | tr -d '[:space:]'
+}
+
+check_process() {
+    local pid="$1"
+    [ -n "${pid}" ] || return 1
+    kill -0 "${pid}" 2>/dev/null || return 1
+    # Treat a zombie as not running.
+    if [ -r "/proc/${pid}/stat" ]; then
+        local state
+        state=$(awk '{print $3}' "/proc/${pid}/stat" 2>/dev/null)
+        [ "${state}" = "Z" ] && return 1
+    fi
+    return 0
+}
+
+is_running() {
+    local pid
+    pid=$(read_pid) || return 1
+    check_process "${pid}"
+}
+
+cleanup_stale() {
+    if ! is_running; then
+        rm -f "${PID_FILE}" "${SOCKET_PATH}" 2>/dev/null || true
+    fi
+}
+
+start_app() {
+    if is_running; then
+        return 0
+    fi
+    cleanup_stale
+    if [ ! -x "${APP_BIN}" ]; then
+        fail "启动失败：找不到可执行文件 ${APP_BIN}，请重新安装应用。"
+        return 1
+    fi
+    log_msg "Starting liverecsync ..."
+    # The Rust service writes its own structured log to ${LOG_DIR}/app.log.
+    "${APP_BIN}" >> "${LOG_FILE}" 2>&1 &
+    local pid=$!
+    echo "${pid}" > "${PID_FILE}"
+    local i=0
+    while [ "${i}" -lt 40 ]; do
+        if ! check_process "${pid}"; then
+            local tail_msg
+            tail_msg=$(tail -n 3 "${LOG_DIR}/app.log" 2>/dev/null | tr '\n' ' ')
+            fail "启动失败：录制服务提前退出。${tail_msg:+日志：${tail_msg}}"
+            rm -f "${PID_FILE}" "${SOCKET_PATH}" 2>/dev/null || true
+            return 1
+        fi
+        if [ -S "${SOCKET_PATH}" ] && "${APP_BIN}" --healthcheck >/dev/null 2>&1; then
+            log_msg "liverecsync is ready (pid=${pid})"
+            return 0
+        fi
+        sleep 0.5
+        i=$((i + 1))
+    done
+    fail "启动失败：录制服务在 20 秒内未就绪，请查看应用日志 ${LOG_DIR}/app.log。"
+    kill -TERM "${pid}" 2>/dev/null || true
+    sleep 1
+    check_process "${pid}" && kill -KILL "${pid}" 2>/dev/null || true
+    rm -f "${PID_FILE}" "${SOCKET_PATH}" 2>/dev/null || true
+    return 1
+}
+
+terminate_children() {
+    local pid="$1"
+    local children=""
+    if [ -r "/proc/${pid}/task/${pid}/children" ]; then
+        children=$(cat "/proc/${pid}/task/${pid}/children" 2>/dev/null)
+    fi
+    for child in ${children}; do
+        kill -TERM "${child}" 2>/dev/null || true
+    done
+    sleep 1
+    for child in ${children}; do
+        kill -KILL "${child}" 2>/dev/null || true
+    done
+}
+
+stop_app() {
+    local pid
+    if ! pid=$(read_pid) || ! check_process "${pid}"; then
+        cleanup_stale
+        return 0
+    fi
+    log_msg "Stopping liverecsync (pid=${pid}) ..."
+    kill -TERM "${pid}" 2>/dev/null || true
+    local i=0
+    while check_process "${pid}" && [ "${i}" -lt 60 ]; do
+        sleep 1
+        i=$((i + 1))
+    done
+    if check_process "${pid}"; then
+        log_msg "Process did not exit within 60s; terminating its children and killing pid=${pid}"
+        terminate_children "${pid}"
+        kill -KILL "${pid}" 2>/dev/null || true
+        sleep 1
+    fi
+    rm -f "${PID_FILE}" "${SOCKET_PATH}" 2>/dev/null || true
+    log_msg "liverecsync stopped"
+    return 0
+}
+
+case "${1:-}" in
+    start)
+        start_app
+        exit $?
+        ;;
+    stop)
+        stop_app
+        exit $?
+        ;;
+    restart)
+        stop_app
+        start_app
+        exit $?
+        ;;
+    status)
+        if is_running; then
+            exit 0
+        fi
+        cleanup_stale
+        exit 3
+        ;;
+    *)
+        fail "未知的生命周期命令：${1:-（空）}"
+        exit 1
+        ;;
+esac

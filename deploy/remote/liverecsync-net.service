@@ -1,0 +1,15 @@
+[Unit]
+Description=liverecsync remote Hysteria port-hopping firewall rules
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/opt/liverecsync/bin/liverecsync-agent apply-net
+ExecReload=/opt/liverecsync/bin/liverecsync-agent apply-net
+StandardOutput=append:/opt/liverecsync/logs/net.log
+StandardError=append:/opt/liverecsync/logs/net.log
+
+[Install]
+WantedBy=multi-user.target

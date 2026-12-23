@@ -1,0 +1,6 @@
+#!/bin/bash
+# Stop the service if still running. User recordings and configuration are NOT deleted here.
+if [ -x "${TRIM_APPDEST:-/nonexistent}/../cmd/main" ]; then
+    "${TRIM_APPDEST}/../cmd/main" stop >/dev/null 2>&1 || true
+fi
+exit 0

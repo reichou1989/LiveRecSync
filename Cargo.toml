@@ -1,0 +1,44 @@
+[package]
+name = "liverecsync"
+version = "1.1.0"
+edition = "2021"
+description = "直播录传 - 支持远程主机录制的飞牛 FNOS 直播录制服务"
+license = "MIT"
+
+[[bin]]
+name = "liverecsync"
+path = "src/main.rs"
+
+[[bin]]
+name = "liverecsync-agent"
+path = "src/agent_main.rs"
+
+[dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio", "matched-path"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "process", "fs", "net", "time", "sync", "io-util"] }
+tokio-util = { version = "0.7", features = ["io"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "gzip", "brotli", "deflate", "json", "socks"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+async-trait = "0.1"
+chrono = { version = "0.4", features = ["serde"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+thiserror = "2"
+anyhow = "1"
+libc = "0.2"
+fs2 = "0.4"
+chacha20poly1305 = "0.10"
+rand = "0.8"
+hex = "0.4"
+url = "2"
+sha2 = "0.10"
+rcgen = "0.12"
+
+[profile.release]
+opt-level = 2
+lto = "thin"
+codegen-units = 4
+strip = true
