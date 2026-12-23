@@ -32,6 +32,63 @@ fn sha256_file_hex(path: &Path) -> Option<String> {
     Some(hex::encode(Sha256::digest(&bytes)))
 }
 
+/// Extract an FFmpeg `.tar.xz` archive. GNU tar/busybox tar delegate `.xz` decompression to the
+/// external `xz` binary, which is absent on some minimal server images. Prefer `tar -xJf`, then
+/// fall back to Python's standard-library `lzma` + uncompressed `tar -xf` when `xz` is missing.
+async fn extract_tar_xz(archive: &Path, dest: &Path) -> Result<(), String> {
+    extract_tar_xz_with_path(archive, dest, None).await
+}
+
+async fn extract_tar_xz_with_path(archive: &Path, dest: &Path, path_override: Option<&Path>) -> Result<(), String> {
+    let apply_path = |cmd: &mut tokio::process::Command| {
+        if let Some(path) = path_override {
+            cmd.env("PATH", path);
+        }
+    };
+    let mut primary_cmd = tokio::process::Command::new("tar");
+    primary_cmd.args(["-xJf"]).arg(archive).arg("-C").arg(dest);
+    apply_path(&mut primary_cmd);
+    let primary = primary_cmd.output().await;
+    match primary {
+        Ok(out) if out.status.success() => return Ok(()),
+        Ok(out) => {
+            let first_err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            let tar_path = archive.with_extension("tar");
+            let mut py_cmd = tokio::process::Command::new("python3");
+            py_cmd
+                .args(["-c", "import lzma,sys; open(sys.argv[2],'wb').write(lzma.open(sys.argv[1],'rb').read())"])
+                .arg(archive)
+                .arg(&tar_path);
+            apply_path(&mut py_cmd);
+            let py = py_cmd.output().await;
+            if let Ok(pyout) = py {
+                if pyout.status.success() && tar_path.is_file() {
+                    let mut tar_cmd = tokio::process::Command::new("tar");
+                    tar_cmd.args(["-xf"]).arg(&tar_path).arg("-C").arg(dest);
+                    apply_path(&mut tar_cmd);
+                    let extracted = tar_cmd.output().await;
+                    let _ = fs::remove_file(&tar_path);
+                    if let Ok(tout) = extracted {
+                        if tout.status.success() {
+                            tracing::info!("系统缺少 xz，已通过 Python lzma 回退解压 FFmpeg 归档");
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+            let _ = fs::remove_file(&tar_path);
+            let lower = first_err.to_ascii_lowercase();
+            let hint = if first_err.contains("xz") || lower.contains("not found") || lower.contains("no such file") {
+                "；请安装 xz 解压工具（Debian/Ubuntu: xz-utils，RHEL/Fedora/Alpine: xz），或重新运行最新 install-agent.sh"
+            } else {
+                ""
+            };
+            Err(format!("解压 FFmpeg 失败：{first_err}{hint}"))
+        }
+        Err(e) => Err(format!("解压 FFmpeg 失败：{e}")),
+    }
+}
+
 fn verify_manifest(dir: &Path, names: &[&str]) -> bool {
     let Ok(raw) = fs::read_to_string(dir.join(".sha256")) else { return false };
     for name in names {
@@ -328,12 +385,9 @@ impl ComponentCache {
         fs::create_dir_all(&tmpdir).map_err(|e| e.to_string())?;
         let archive_path = tmpdir.join(&filename);
         fs::write(&archive_path, &archive).map_err(|e| e.to_string())?;
-        let output = tokio::process::Command::new("tar")
-            .args(["-xJf"]).arg(&archive_path).arg("-C").arg(&tmpdir).output().await
-            .map_err(|e| format!("解压 FFmpeg 失败：{e}"))?;
-        if !output.status.success() {
+        if let Err(err) = extract_tar_xz(&archive_path, &tmpdir).await {
             let _ = fs::remove_dir_all(&tmpdir);
-            return Err(format!("解压 FFmpeg 失败：{}", String::from_utf8_lossy(&output.stderr)));
+            return Err(err);
         }
         let mut found_ff = None;
         let mut found_fp = None;
@@ -443,5 +497,53 @@ mod tests {
         assert!(names.iter().position(|n| n == "2.10.0") < names.iter().position(|n| n == "2.9.0"));
         assert!(!names.iter().any(|n| n == "not-a-version"));
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn extracts_tar_xz_via_python_when_system_xz_missing() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let base = std::env::temp_dir().join(format!("lr-tarx-test-{}", uuid::Uuid::new_v4().simple()));
+            let src = base.join("src");
+            fs::create_dir_all(src.join("bundle/bin")).unwrap();
+            fs::write(src.join("bundle/bin/ffmpeg"), b"fake-ffmpeg").unwrap();
+            let archive = base.join("ffmpeg-test.tar.xz");
+            let status = tokio::process::Command::new("tar")
+                .args(["-cJf"])
+                .arg(&archive)
+                .arg("-C")
+                .arg(&src)
+                .arg("bundle")
+                .status()
+                .await
+                .unwrap();
+            assert!(status.success(), "creating the test .tar.xz fixture requires xz in the build environment");
+
+            let fake_path = base.join("path");
+            fs::create_dir_all(&fake_path).unwrap();
+            let tar_wrapper = fake_path.join("tar");
+            fs::write(
+                &tar_wrapper,
+                "#!/bin/sh\ncase \" $* \" in\n  *\" -xJf \"*) echo 'tar (child): xz: Cannot exec: No such file or directory' >&2; exit 2 ;;\nesac\nexec /usr/bin/tar \"$@\"\n",
+            )
+            .unwrap();
+            fs::set_permissions(&tar_wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+            let py = tokio::process::Command::new("sh")
+                .args(["-c", "command -v python3"])
+                .output()
+                .await
+                .unwrap();
+            let py = String::from_utf8_lossy(&py.stdout).trim().to_string();
+            assert!(!py.is_empty(), "python3 is required for the lzma fallback test");
+            std::os::unix::fs::symlink(&py, fake_path.join("python3")).unwrap();
+
+            let dest = base.join("out");
+            fs::create_dir_all(&dest).unwrap();
+            let result = extract_tar_xz_with_path(&archive, &dest, Some(&fake_path)).await;
+            assert!(result.is_ok(), "fallback extraction failed: {result:?}");
+            assert_eq!(fs::read(dest.join("bundle/bin/ffmpeg")).unwrap(), b"fake-ffmpeg");
+            let _ = fs::remove_dir_all(&base);
+        }
     }
 }

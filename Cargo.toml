@@ -1,6 +1,6 @@
 [package]
 name = "liverecsync"
-version = "1.1.0"
+version = "1.1.1"
 edition = "2021"
 description = "直播录传 - 支持远程主机录制的飞牛 FNOS 直播录制服务"
 license = "MIT"

@@ -1,5 +1,5 @@
 appname               = liverecsync
-version               = 1.1.0
+version               = 1.1.1
 display_name          = 直播录传
 desc                  = 直播录传（LiveRecSync）是面向飞牛 FNOS 的直播录制应用：支持 SOOP、PandaTV、B站、抖音开播值守与本机录制，支持多台远程主机录制回传、Hysteria 2 加密隧道、分片校验与无损合并 MP4；提供封面缓存、平台账号/代理、AI 标题翻译（自定义模型、残留韩语二次翻译与独立翻译日志）、录像播放下载和日志排障。开发者：REi；项目地址：https://github.com/reichou1989/LiveRecSync
 platform              = x86
@@ -12,4 +12,4 @@ desktop_applaunchname = liverecsync.main
 ctl_stop              = true
 disable_authorization_path = false
 micro_app             = true
-changelog             = 1.1.0 正式版完整更新说明：1. 本机直播录制：支持 SOOP、PandaTV、B站、抖音四平台开播值守、自动录制、定时分段、逐段无损转 MP4、磁盘保护与历史录像聚合。2. 远程录制：多台 Linux 主机池调度与本机兜底，独立证书与 Hysteria 2 加密隧道，Agent 部署/配对/在线升级，分片校验、断点续传、ACK 后远端清理、分组无损合并 MP4、缺失片段标记与崩溃恢复。3. AI 标题翻译：模型与接口地址完全自定义，兼容 Chat Completions/Responses，面向韩语直播语境优化，全局串行队列，残留韩语逐片段二次翻译、合并润色与无法翻译时保留韩文原字。4. 新增独立“AI 翻译日志”与日志页查看，完整记录第一轮、残留检测、二次翻译、合并初稿、润色和最终结果。5. 界面与体验：远程主机卡片固定“正在进行的任务”标题及录制中/收尾中标签与耗时布局；直播间卡片移除当前文件展示；本地/远程来源标识；封面缓存、平台账号/代理与拉流检测、多日志源对比。6. 安全与维护：Cookie/密码/Token/翻译 Key 等敏感信息加密保存，配置两阶段提交与回滚，日志脱敏，组件与 Agent 升级校验；Rust 模块化拆分便于长期维护。开发者：REi，GitHub：https://github.com/reichou1989/LiveRecSync
+changelog             = 1.1.1：修复旧版远程主机执行 install-agent.sh 升级时因系统缺少 xz 导致“解压 FFmpeg 失败”的问题：安装脚本自动安装 xz-utils/xz 解压依赖，Agent 新增 Python lzma 回退解压与明确的依赖提示。1.1.0 全部功能保持不变：本机与远程直播录制、Hysteria 2 隧道、分片校验与无损合并、AI 韩语标题翻译及残留二次翻译润色、独立 AI 翻译日志、封面与代理、飞牛应用中心正式介绍与更新说明。开发者：REi，GitHub：https://github.com/reichou1989/LiveRecSync

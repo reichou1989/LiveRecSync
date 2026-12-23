@@ -11,6 +11,35 @@ VERSION="${LIVERECSYNC_AGENT_VERSION:-latest}"
 ROOT="/opt/liverecsync"
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
+
+# FFmpeg is distributed as .tar.xz; GNU/busybox tar need an external xz binary to unpack it.
+# Install it automatically when the host is missing it; the Agent also has a Python lzma fallback.
+ensure_xz() {
+  if command -v xz >/dev/null 2>&1; then
+    return 0
+  fi
+  echo "==> 未检测到 xz，尝试自动安装 FFmpeg 解压依赖"
+  if command -v apt-get >/dev/null 2>&1; then
+    DEBIAN_FRONTEND=noninteractive apt-get update -qq >/dev/null 2>&1 || true
+    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq xz-utils >/dev/null 2>&1 || true
+  elif command -v dnf >/dev/null 2>&1; then
+    dnf install -y xz >/dev/null 2>&1 || true
+  elif command -v yum >/dev/null 2>&1; then
+    yum install -y xz >/dev/null 2>&1 || true
+  elif command -v apk >/dev/null 2>&1; then
+    apk add --no-cache xz >/dev/null 2>&1 || true
+  elif command -v zypper >/dev/null 2>&1; then
+    zypper --non-interactive install xz >/dev/null 2>&1 || true
+  elif command -v pacman >/dev/null 2>&1; then
+    pacman -Sy --noconfirm xz >/dev/null 2>&1 || true
+  fi
+  if command -v xz >/dev/null 2>&1; then
+    echo "==> xz 解压依赖已就绪"
+  else
+    echo "==> 警告：xz 仍不可用，将尝试 Agent 内置 Python lzma 回退解压；若失败请手动安装 xz-utils（Debian/Ubuntu）或 xz（RHEL/Fedora/Alpine）后重新运行本脚本"
+  fi
+}
+
 if [ "${VERSION}" = "latest" ]; then
   BASE="${REPO}/releases/latest/download"
 else
@@ -23,6 +52,7 @@ curl -fL --retry 3 --connect-timeout 15 -o "$TMP/SHA256SUMS" "${BASE}/SHA256SUMS
 install -d -m 755 "$ROOT" "$ROOT/bin" "$ROOT/config" "$ROOT/certs" "$ROOT/data" "$ROOT/recordings" "$ROOT/logs" "$ROOT/run" "$ROOT/releases" "$ROOT/updates"
 install -m 0755 "$TMP/liverecsync-agent-linux-amd64" "$ROOT/bin/liverecsync-agent"
 echo "==> 下载并校验运行时组件 Hysteria 2 / FFmpeg"
+ensure_xz
 "$ROOT/bin/liverecsync-agent" ensure-components
 cat > /etc/systemd/system/liverecsync-agent.service <<'EOF'
 [Unit]

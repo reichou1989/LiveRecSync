@@ -4,7 +4,7 @@
 
 - **开发者**：REi
 - **项目地址**：<https://github.com/reichou1989/LiveRecSync>
-- **当前版本**：1.1.0
+- **当前版本**：1.1.1
 - **应用包名**：`liverecsync`
 - **许可**：[MIT](LICENSE)
 
@@ -147,7 +147,7 @@
 
 ### 远程录制主机（可选）
 
-1. 在应用中启用远程主机功能并阅读权限/风险说明。远程主机需为 **Linux x86_64 + systemd**，并具备 root 权限用于安装服务与网络规则。
+1. 在应用中启用远程主机功能并阅读权限/风险说明。远程主机需为 **Linux x86_64 + systemd**，并具备 root 权限用于安装服务与网络规则。FFmpeg 以 `.tar.xz` 分发，安装脚本会在缺少 `xz` 时自动尝试安装（Debian/Ubuntu 为 `xz-utils`，RHEL/Fedora/Alpine 为 `xz`），Agent 同时内置 Python `lzma` 回退解压；如主机既无 `xz` 也无 `python3`，请先手动安装 `xz` 后重试。
 2. 在远程主机执行安装脚本（脚本会下载 Agent、校验 SHA-256、安装 Hysteria 2 与 FFmpeg 组件并注册 systemd 服务）：
    ```bash
    curl -fsSL https://github.com/reichou1989/LiveRecSync/releases/latest/download/install-agent.sh | sudo bash
