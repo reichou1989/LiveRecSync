@@ -1,5 +1,5 @@
 appname               = liverecsync
-version               = 1.1.3
+version               = 1.1.4
 display_name          = 直播录传
 desc                  = 直播录传（LiveRecSync）是面向飞牛 FNOS 的直播录制应用：支持 SOOP、PandaTV、B站、抖音开播值守与本机录制，支持多台远程主机录制回传、Hysteria 2 加密隧道、分片校验与无损合并 MP4；提供封面缓存、平台账号/代理、AI 标题翻译（自定义模型、残留韩语二次翻译与独立翻译日志）、录像播放下载和日志排障。开发者：REi；项目地址：https://github.com/reichou1989/LiveRecSync
 platform              = x86
@@ -13,4 +13,4 @@ desktop_applaunchname = liverecsync.main
 ctl_stop              = true
 disable_authorization_path = false
 micro_app             = true
-changelog             = 1.1.3：修复应用上架兼容性声明。应用使用统一网关及飞牛开放文件接口（trim.file.userAccess、trim.file.userAcl、trim.file.path），manifest 新增 os_min_version=1.2.0401，限制低版本 fnOS 安装。1.1.2 全部功能保持不变：全局检测间隔默认 300 秒、全局检测并发限制默认 3、手动检测与远程复查共用且不可绕过上限、本地与远程录制期间不周期性复查平台、修复正常下播残留“停止中”。开发者：REi，GitHub：https://github.com/reichou1989/LiveRecSync
+changelog             = 1.1.4：远程录制可靠性与独立升级改造。远程 Agent 改用独立版本（1.2.0）与独立发布渠道；任务创建不确定时使用同一任务号重试，不再一秒判失败后重复开录，增加 Agent 任务清单对账与孤儿文件告警；下载改为无进展超时与断点续传，坏分段有限重试后隔离并继续拉取后续分段，合并时缺口前后分组且标记缺失不跨缺口拼接；远程磁盘同时预留最低空间与分段余量，disk_low 主机冷却；Agent 任务日志由独立日志小进程按 1 MiB 滚动保留最近 2 份并限制总占用；修复全局检测间隔默认 300 秒与检测并发限制、远程录制期间停止周期复查、下播停止中清理等 1.1.2/1.1.3 功能保持不变。开发者：REi，GitHub：https://github.com/reichou1989/LiveRecSync

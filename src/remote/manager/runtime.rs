@@ -167,9 +167,15 @@ impl RemoteManager {
             Ok(h) => {
                 let mut became_paired = false;
                 {
-                    let mut map = self.runtime.write().await;
-                    let rt = map.entry(host_id.to_string()).or_default();
-                    rt.tracker.success(now);
+                let mut map = self.runtime.write().await;
+                let rt = map.entry(host_id.to_string()).or_default();
+                let required = gb_to_bytes(host.min_free_gb)
+                    .saturating_add(RESERVED_SEGMENT_BYTES)
+                    .saturating_add(DISK_RECOVERY_HYSTERESIS_BYTES);
+                if h.metrics.disk_free_bytes >= required {
+                    rt.disk_low_blocked = false;
+                }
+                rt.tracker.success(now);
                     rt.metrics = h.metrics.clone();
                     rt.history.push_back(h.metrics.clone());
                     while rt.history.len() > 60 {

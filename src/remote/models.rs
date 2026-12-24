@@ -22,6 +22,7 @@ pub const DEFAULT_UNACKED_TTL_DAYS: u64 = 7;
 pub const OLD_FILE_WARN_HOURS: u64 = 24;
 pub const AGENT_API_PORT: u16 = 17890;
 pub const RESERVED_SEGMENT_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+pub const DISK_RECOVERY_HYSTERESIS_BYTES: u64 = 512 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
@@ -471,6 +472,15 @@ pub struct RemoteSegmentState {
     /// Why this segment can no longer be obtained from the Agent (expired, destroyed, task lost).
     #[serde(default)]
     pub missing_reason: Option<String>,
+    /// Consecutive full-file verification failures (size/hash/fingerprint/duration).
+    #[serde(default)]
+    pub integrity_failures: u32,
+    /// Consecutive transfer attempts that made no forward byte progress.
+    #[serde(default)]
+    pub no_progress_failures: u32,
+    /// Unix timestamp before which this Pending segment is not selected again.
+    #[serde(default)]
+    pub next_retry_at: Option<i64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]

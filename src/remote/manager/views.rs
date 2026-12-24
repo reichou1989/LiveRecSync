@@ -535,10 +535,13 @@ impl RemoteManager {
                 any_judging = true;
             }
             let active = self.active_attempts_on_host(&h.id).await;
-    let disk_ok = crate::remote::planner::disk_eligible(
-                rt.metrics.disk_free_bytes,
-                gb_to_bytes(h.min_free_gb),
-            );
+    let disk_ok = !rt.disk_low_blocked
+        && crate::remote::planner::disk_eligible(
+            rt.metrics.disk_free_bytes,
+            gb_to_bytes(h.min_free_gb)
+                .saturating_add(RESERVED_SEGMENT_BYTES)
+                .saturating_add(DISK_RECOVERY_HYSTERESIS_BYTES),
+        );
             snaps.push(HostSnapshot {
                 id: h.id.clone(),
                 enabled: true,

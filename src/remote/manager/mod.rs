@@ -60,6 +60,9 @@ struct HostRuntime {
     tunnel_port: Option<u16>,
     last_error: Option<String>,
     last_assign_ms: i64,
+    disk_low_blocked: bool,
+    last_reconcile_ms: i64,
+    reconcile_warned: HashSet<String>,
 }
 
 struct TunnelProc {
@@ -97,6 +100,7 @@ pub struct RemoteManager {
     handles: StdMutex<Vec<JoinHandle<()>>>,
     expired_audited: StdMutex<HashSet<String>>,
     upgrades: StdMutex<HashMap<String, HostUpgradeStatus>>,
+    latest_agent_release: StdMutex<Option<(String, String)>>,
     latest_components: StdMutex<LatestComponents>,
     components: crate::remote::components::ComponentCache,
     local_hysteria_path: StdMutex<Option<PathBuf>>,
@@ -209,6 +213,7 @@ impl RemoteManager {
             handles: StdMutex::new(Vec::new()),
             expired_audited: StdMutex::new(HashSet::new()),
             upgrades: StdMutex::new(HashMap::new()),
+            latest_agent_release: StdMutex::new(None),
             latest_components: StdMutex::new(LatestComponents::default()),
             components: crate::remote::components::ComponentCache::new(components_dir),
             local_hysteria_path: StdMutex::new(None),
@@ -254,6 +259,7 @@ impl RemoteManager {
             loop {
                 let Some(m) = weak.upgrade() else { break };
                 m.refresh_latest_components().await;
+                m.refresh_latest_agent_release().await;
                 drop(m);
                 tokio::time::sleep(std::time::Duration::from_secs(6 * 3600)).await;
             }

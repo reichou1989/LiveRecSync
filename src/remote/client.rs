@@ -191,7 +191,15 @@ impl AgentClient {
         if existing > 0 {
             req = req.header(reqwest::header::RANGE, format!("bytes={existing}-"));
         }
-        let resp = req.timeout(Duration::from_secs(300)).send().await.map_err(|e| AgentCallError {
+        // Bound connection response and each idle gap between body chunks, not the
+        // total transfer time. A slow but steadily progressing multi-hundred-MB
+        // segment may run for minutes; a genuinely stalled link fails quickly and
+        // resumes from the bytes already written via Range on the next attempt.
+        let resp = tokio::time::timeout(Duration::from_secs(30), req.send()).await.map_err(|_| AgentCallError {
+            status: None,
+            code: "timeout".into(),
+            message: "下载分段失败：等待 Agent 响应超时".into(),
+        })?.map_err(|e| AgentCallError {
             status: None,
             code: if e.is_timeout() { "timeout".into() } else { "transport".into() },
             message: format!("下载分段失败：{e}"),
@@ -230,11 +238,19 @@ impl AgentClient {
         })?;
         let mut resp = resp;
         let mut written = 0u64;
-        while let Some(chunk) = resp.chunk().await.map_err(|e| AgentCallError {
-            status: None,
-            code: "transport".into(),
-            message: format!("读取分段数据流失败：{e}"),
-        })? {
+        loop {
+            let next = tokio::time::timeout(Duration::from_secs(45), resp.chunk()).await.map_err(|_| AgentCallError {
+                status: None,
+                code: "timeout".into(),
+                message: "读取分段数据流超时：45 秒未收到新数据".into(),
+            })?;
+            let Some(chunk) = next.map_err(|e| AgentCallError {
+                status: None,
+                code: "transport".into(),
+                message: format!("读取分段数据流失败：{e}"),
+            })? else {
+                break;
+            };
             file.write_all(&chunk).await.map_err(|e| AgentCallError {
                 status: None,
                 code: "io".into(),

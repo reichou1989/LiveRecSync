@@ -2,6 +2,51 @@ use super::*;
 
 impl RemoteManager {
 
+    /// Compare the controller's persisted attempts with the tasks that really exist
+    /// (or really still have files) on one Agent. Never deletes historical data:
+    /// an untracked *active* task is stopped immediately to bound damage; any
+    /// already-ended/unacked mismatch is logged and surfaced by diagnostics until
+    /// an operator decides whether to recover or destroy it.
+    pub(crate) async fn reconcile_agent_tasks(self: &Arc<Self>, host_id: &str) {
+        let Some(host) = self.host_by_id(host_id).await else { return };
+        let Ok((client, _, _)) = self.client_for_host(host_id).await else { return };
+        let Ok(view) = client.list_tasks().await else { return };
+        let attempts: Vec<TaskAttempt> = self.sessions.read().await.iter()
+            .flat_map(|s| s.attempts.iter().cloned()).collect();
+        let by_id: HashMap<&str, &TaskAttempt> = attempts.iter().map(|a| (a.task_id.as_str(), a)).collect();
+        for task in &view.tasks {
+            let active = matches!(task.status.as_str(), "starting" | "recording" | "stopping");
+            let unacked = task.segments.iter().filter(|s| !s.acked && !s.destroyed).count() as u64;
+            let bytes: u64 = task.segments.iter().filter(|s| !s.acked && !s.destroyed).map(|s| s.size_bytes).sum();
+            let tracked = by_id.get(task.id.as_str()).copied();
+            let orphan_active = active && tracked.map(|a| a.final_seq_known).unwrap_or(true);
+            let orphan_files = !active && unacked > 0 && tracked.map(|a| matches!(a.status, AttemptStatus::Failed)).unwrap_or(true);
+            if orphan_active {
+                let _ = client.stop_task(&task.id, "orphan_cleanup").await;
+                self.store.append_event(&format!(
+                    "ORPHAN_ACTIVE_STOPPED host={} task={} status={} controller_known={}",
+                    host.name, task.id, task.status, tracked.is_some()
+                ));
+                tracing::warn!(target: "liverecsync::remote", host = %host.name, task_id = %task.id, "发现控制器未跟踪的活动Agent任务，已请求停止并保留分段");
+            } else if orphan_files {
+                let key = format!("orphan-files:{}:{}", task.id, unacked);
+                let already = {
+                    let map = self.runtime.read().await;
+                    map.get(host_id).map(|rt| rt.reconcile_warned.contains(&key)).unwrap_or(false)
+                };
+                if !already {
+                    self.update_runtime(host_id, |rt| { rt.reconcile_warned.insert(key); }).await;
+                    self.store.append_event(&format!(
+                        "ORPHAN_FILES_DETECTED host={} task={} unacked_segments={} unacked_bytes={} controller_attempt={}",
+                        host.name, task.id, unacked, bytes,
+                        tracked.map(|a| format!("{:?}", a.status)).unwrap_or_else(|| "missing".into())
+                    ));
+                    tracing::warn!(target: "liverecsync::remote", host = %host.name, task_id = %task.id, unacked, bytes, "发现Agent保留但控制器无法拉取的历史文件，请运行拉取自检并人工确认处置");
+                }
+            }
+        }
+    }
+
     pub async fn host_logs(
         &self,
         id: &str,
@@ -219,6 +264,9 @@ impl RemoteManager {
                         attempts: 0,
                         last_error: None,
                         missing_reason: None,
+                        integrity_failures: 0,
+                        no_progress_failures: 0,
+                        next_retry_at: None,
                     }
                 });
             }
@@ -475,6 +523,30 @@ impl RemoteManager {
                     );
                     let by_id: HashMap<&str, &crate::remote::protocol::AgentTaskView> =
                         tasks.tasks.iter().map(|t| (t.id.as_str(), t)).collect();
+                    let attempts: HashMap<&str, &TaskAttempt> = sessions.iter()
+                        .flat_map(|s| s.attempts.iter())
+                        .map(|a| (a.task_id.as_str(), a))
+                        .collect();
+                    let mut mismatches = Vec::new();
+                    for task in &tasks.tasks {
+                        let unacked = task.segments.iter().filter(|x| !x.acked && !x.destroyed).count();
+                        let active = matches!(task.status.as_str(), "starting" | "recording" | "stopping");
+                        let tracked = attempts.get(task.id.as_str()).copied();
+                        if active && tracked.map(|a| a.final_seq_known).unwrap_or(true) {
+                            mismatches.push(format!("活动孤儿任务 {}（{})", task.id, task.status));
+                        } else if unacked > 0 && tracked.map(|a| matches!(a.status, AttemptStatus::Failed)).unwrap_or(true) {
+                            mismatches.push(format!("失败/未知任务 {} 仍保留 {} 个未ACK分段", task.id, unacked));
+                        }
+                    }
+                    add(
+                        "控制器与Agent任务对账",
+                        mismatches.is_empty(),
+                        if mismatches.is_empty() {
+                            "App账本与Agent实际任务一致，无孤儿活动任务或失败任务残留文件".into()
+                        } else {
+                            format!("发现 {} 项不一致：{}（不会自动删除历史文件，请先确认是否为重复录制并单独处理）", mismatches.len(), mismatches.join("；"))
+                        },
+                    );
                     for (sess, seg) in pending.iter().take(12) {
                         let name = format!("切片 #{}", seg.global_seq);
                         let Some(task) = by_id.get(seg.task_id.as_str()) else {

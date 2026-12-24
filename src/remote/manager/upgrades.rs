@@ -119,14 +119,85 @@ impl RemoteManager {
         Ok("已开始重置本机 Hysteria 客户端".into())
     }
 
-    /// The Agent binary is installed on each remote host from GitHub Releases.
-    /// The target is the current App version's published Agent asset.
+    /// Agent releases use their own `agent-vX.Y.Z` channel and never require an
+    /// App version bump. This URL is the offline fallback until discovery succeeds.
     pub fn latest_agent_asset_url(&self) -> String {
-        "https://github.com/reichou1989/LiveRecSync/releases/latest/download/liverecsync-agent-linux-amd64".to_string()
+        if let Some((_, url)) = self.latest_agent_release.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+            return url;
+        }
+        format!(
+            "https://github.com/reichou1989/LiveRecSync/releases/download/agent-v{}/liverecsync-agent-linux-amd64",
+            crate::models::AGENT_VERSION
+        )
     }
 
     pub fn latest_agent_target(&self) -> String {
-        crate::models::APP_VERSION.to_string()
+        self.latest_agent_release
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|(version, _)| version.clone())
+            .unwrap_or_else(|| crate::models::AGENT_VERSION.to_string())
+    }
+
+    /// Discover the newest independent Agent release. Agent-channel releases are
+    /// marked prerelease so legacy App versions still resolve `/releases/latest`
+    /// to their compatible App release.
+    pub(crate) async fn refresh_latest_agent_release(self: &Arc<Self>) {
+        let client = match reqwest::Client::builder()
+            .timeout(Duration::from_secs(20))
+            .user_agent("liverecsync-app")
+            .build()
+        {
+            Ok(c) => c,
+            Err(_) => return,
+        };
+        let url = "https://api.github.com/repos/reichou1989/LiveRecSync/releases?per_page=50";
+        let Ok(resp) = client
+            .get(url)
+            .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+            .send()
+            .await
+        else {
+            return;
+        };
+        if !resp.status().is_success() {
+            return;
+        }
+        let Ok(list) = resp.json::<serde_json::Value>().await else { return };
+        let Some(items) = list.as_array() else { return };
+        let mut best: Option<(String, String)> = None;
+        for item in items {
+            if item.get("draft").and_then(|v| v.as_bool()).unwrap_or(false) {
+                continue;
+            }
+            let Some(tag) = item.get("tag_name").and_then(|v| v.as_str()) else { continue };
+            let Some(version) = tag.strip_prefix("agent-v").map(str::to_string) else { continue };
+            if version.trim().is_empty() {
+                continue;
+            }
+            let Some(asset_url) = item
+                .get("assets")
+                .and_then(|v| v.as_array())
+                .and_then(|assets| {
+                    assets.iter().find_map(|a| {
+                        if a.get("name").and_then(|v| v.as_str()) == Some("liverecsync-agent-linux-amd64") {
+                            a.get("browser_download_url").and_then(|v| v.as_str()).map(str::to_string)
+                        } else {
+                            None
+                        }
+                    })
+                })
+            else {
+                continue;
+            };
+            if best.as_ref().map(|(cur, _)| version_lt(cur, &version)).unwrap_or(true) {
+                best = Some((version, asset_url));
+            }
+        }
+        if let Some(found) = best {
+            *self.latest_agent_release.lock().unwrap_or_else(|e| e.into_inner()) = Some(found);
+        }
     }
 
     /// Resolve and (if absent) download the local Hysteria client into the NAS component cache.
@@ -399,7 +470,7 @@ impl RemoteManager {
                         state: "verifying".into(),
                         progress: 5,
                         message: Some(format!("已提交组件更新：{}", selected.join(" → "))),
-                        target_version: Some(crate::models::APP_VERSION.to_string()),
+                        target_version: Some(self.latest_agent_target()),
                         updated_at: Some(now_ts()),
                     };
                 }
@@ -452,7 +523,7 @@ impl RemoteManager {
             up.state = state.to_string();
             up.progress = progress;
             up.message = Some(message.clone());
-            up.target_version = Some(crate::models::APP_VERSION.to_string());
+            up.target_version = Some(self.latest_agent_target());
             up.updated_at = Some(now_ts());
         }
         self.append_component_log(id, state, progress, &message);

@@ -1,14 +1,14 @@
 //! Dedicated Linux x86_64 remote recording Agent binary.
 
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use anyhow::{bail, Context, Result};
 use tracing_subscriber::fmt::MakeWriter;
 
-use liverecsync::models::APP_VERSION;
+use liverecsync::models::AGENT_VERSION;
 use liverecsync::remote::bundle::REMOTE_ROOT;
 use liverecsync::remote::protocol::{AgentFileConfig, AgentHysteriaConfig};
 use liverecsync::remote_agent::api::router;
@@ -49,6 +49,106 @@ fn init_logging(path: &std::path::Path) {
             .with_ansi(false)
             .with_writer(writer)
             .try_init();
+    }
+}
+
+const TASK_LOG_MAX_BYTES: u64 = 1024 * 1024;
+const TASK_LOG_KEEP_FILES: usize = 2;
+
+fn rotate_task_log(path: &std::path::Path) {
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("task.log");
+    for i in (1..=TASK_LOG_KEEP_FILES).rev() {
+        let dst = path.with_file_name(format!("{name}.{i}"));
+        let src = if i == 1 { path.to_path_buf() } else { path.with_file_name(format!("{name}.{}", i - 1)) };
+        if i == TASK_LOG_KEEP_FILES && dst.exists() {
+            let _ = std::fs::remove_file(&dst);
+        }
+        if src.exists() {
+            let _ = std::fs::rename(&src, &dst);
+        }
+    }
+}
+
+/// Independent per-task log keeper process. It remains alive across Agent hot
+/// upgrades (systemd `KillMode=process` keeps child processes) and reads FFmpeg
+/// stderr through a pipe, writing bounded rolling files owned by this process.
+fn run_task_log_helper(args: &[String]) -> i32 {
+    let Some((log_arg, cmd)) = args.split_first() else { return 2 };
+    let Some((sep, ffmpeg_args)) = cmd.split_first() else { return 2 };
+    if sep != "--" || ffmpeg_args.is_empty() {
+        return 2;
+    }
+    let log_path = std::path::PathBuf::from(log_arg);
+    if let Some(parent) = log_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if fs::metadata(&log_path).map(|m| m.len() >= TASK_LOG_MAX_BYTES).unwrap_or(false) {
+        rotate_task_log(&log_path);
+    }
+    let open_writer = || -> std::io::Result<std::fs::File> {
+        OpenOptions::new().create(true).append(true).open(&log_path)
+    };
+    let mut writer = match open_writer() {
+        Ok(f) => f,
+        Err(_) => return 1,
+    };
+    let mut size = fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0);
+    let mut child = match std::process::Command::new(&ffmpeg_args[0])
+        .args(&ffmpeg_args[1..])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = writeln!(writer, "启动 FFmpeg 失败：{e}");
+            return 1;
+        }
+    };
+    // The Agent uses the real FFmpeg PID for /proc adoption and signals.
+    println!("PID {}", child.id());
+    let _ = std::io::stdout().flush();
+    let mut stderr = match child.stderr.take() {
+        Some(s) => s,
+        None => return 1,
+    };
+    let mut buf = [0u8; 8192];
+    loop {
+        match stderr.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if writer.write_all(&buf[..n]).is_err() {
+                    // Keep draining even if the log file is temporarily unwritable
+                    // so FFmpeg can never block on a full pipe.
+                    continue;
+                }
+                size = size.saturating_add(n as u64);
+                if size >= TASK_LOG_MAX_BYTES {
+                    let _ = writer.flush();
+                    drop(writer);
+                    rotate_task_log(&log_path);
+                    match open_writer() {
+                        Ok(f) => {
+                            writer = f;
+                            size = 0;
+                        }
+                        Err(_) => {
+                            // Retry opening lazily on next write chunk.
+                            writer = match open_writer() { Ok(f) => f, Err(_) => return 1 };
+                            size = 0;
+                        }
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    let _ = writer.flush();
+    match child.wait() {
+        Ok(status) => status.code().unwrap_or(1),
+        Err(_) => 1,
     }
 }
 
@@ -348,8 +448,12 @@ async fn run() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
     let mode = args.get(1).map(String::as_str).unwrap_or("serve");
     if mode == "--version" || mode == "-V" {
-        println!("liverecsync-agent {}", APP_VERSION);
+        println!("liverecsync-agent {}", AGENT_VERSION);
         return Ok(());
+    }
+    if mode == "__task-log" {
+        let code = run_task_log_helper(&args[2..]);
+        std::process::exit(code);
     }
     let paths = AgentPaths::from_root(root_dir());
     if mode == "apply-net" {
@@ -402,7 +506,7 @@ async fn run() -> Result<()> {
         .await
         .with_context(|| format!("绑定 Agent 地址失败：{}", cfg.bind_addr))?;
     tracing::info!(
-        version = APP_VERSION,
+        version = AGENT_VERSION,
         bind = %cfg.bind_addr,
         max_recordings = cfg.max_recordings,
         config_revision = cfg.config_revision,

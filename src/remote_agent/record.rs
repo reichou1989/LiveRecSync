@@ -11,10 +11,10 @@ use std::time::{Duration, Instant};
 use chrono::Utc;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::process::Command;
 
-use crate::models::APP_VERSION;
+use crate::models::AGENT_VERSION;
 use crate::version_utils::{normalize_ffmpeg_version, normalize_version};
 use crate::remote::bundle::{render_hysteria_server_yaml, REMOTE_ROOT};
 use crate::remote::models::{OldFileTask, StreamFingerprint, OLD_FILE_WARN_HOURS};
@@ -321,6 +321,37 @@ impl AgentState {
             let _ = fs::copy(&path, &rotated);
             let _ = fs::OpenOptions::new().write(true).open(&path).and_then(|f| f.set_len(0));
         }
+        self.prune_task_log_budget();
+    }
+
+    fn prune_task_log_budget(&self) {
+        const MAX_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
+        let active: std::collections::HashSet<String> = {
+            let tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
+            tasks.values().filter(|t| matches!(t.view.status.as_str(), "starting" | "recording" | "stopping"))
+                .map(|t| t.view.id.clone()).collect()
+        };
+        let mut files: Vec<(std::time::SystemTime, u64, PathBuf, String)> = Vec::new();
+        let Ok(entries) = fs::read_dir(&self.paths.logs) else { return };
+        let mut total = 0u64;
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if !name.starts_with("task-") || !name.contains(".log") { continue; }
+            let task_id = name.strip_prefix("task-").and_then(|s| s.split(".log").next()).unwrap_or("").to_string();
+            let Ok(meta) = entry.metadata() else { continue };
+            if !meta.is_file() { continue; }
+            total = total.saturating_add(meta.len());
+            files.push((meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH), meta.len(), entry.path(), task_id));
+        }
+        if total <= MAX_TOTAL_BYTES { return; }
+        files.sort_by_key(|(m, _, _, _)| *m);
+        for (_, len, path, task_id) in files {
+            if total <= MAX_TOTAL_BYTES { break; }
+            if active.contains(&task_id) { continue; }
+            if fs::remove_file(&path).is_ok() {
+                total = total.saturating_sub(len);
+            }
+        }
     }
 
     fn prune_task_history(&self) {
@@ -519,7 +550,7 @@ impl AgentState {
         AgentHealth {
             ok: true,
             protocol_version: crate::remote::protocol::AGENT_PROTOCOL_VERSION,
-            agent_version: APP_VERSION.into(),
+            agent_version: AGENT_VERSION.into(),
             hysteria_version: binary_version(&self.paths.bin.join("hysteria")).await,
             ffmpeg_version: binary_version(&self.ffmpeg_path(&cfg)).await,
             ffprobe_version: binary_version(&self.ffprobe_path(&cfg)).await,
@@ -575,8 +606,13 @@ impl AgentState {
             }
         }
         let free = fs2::available_space(&self.paths.recordings).unwrap_or(0);
-        let min_free = req.min_free_bytes.max(cfg.min_free_bytes);
-        if free < min_free {
+        // Keep both the configured disk floor and the reserved next-segment
+        // headroom intact before accepting another FFmpeg task.
+        let required_free = req
+            .min_free_bytes
+            .max(cfg.min_free_bytes)
+            .saturating_add(req.reserve_bytes.max(cfg.reserve_bytes));
+        if free <= required_free {
             return Err(AgentError::new(507, "disk_low", "远程主机剩余磁盘空间不足"));
         }
         let task_dir = self.paths.recordings.join(&req.task_id);
@@ -1265,32 +1301,58 @@ async fn run_ffmpeg_task(
     let ffmpeg = state.ffmpeg_path(cfg);
     let pattern = task_dir.join("seg_%06d.ts");
     let args = build_agent_ffmpeg_args(req, &pattern);
-    let log_file = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(log_path)
-        .map_err(|e| format!("打开任务日志失败：{e}"))?;
-    let mut child = Command::new(&ffmpeg);
-    child
-        .args(&args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::from(log_file))
-        .env_remove("HTTP_PROXY")
-        .env_remove("HTTPS_PROXY")
-        .env_remove("ALL_PROXY")
-        .env_remove("http_proxy")
-        .env_remove("https_proxy")
-        .env_remove("all_proxy");
-    let mut child = child.spawn().map_err(|e| format!("启动 FFmpeg 失败：{e}"))?;
-    let pid = child.id();
-    let start_ticks = pid.and_then(proc_start_ticks);
+    let helper = std::env::current_exe().map_err(|e| format!("定位 Agent 日志程序失败：{e}"))?;
+    let helper_name = helper.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    let use_log_helper = std::env::var("LIVERECSYNC_DIRECT_FFMPEG_LOG").ok().as_deref() != Some("1")
+        && (helper_name == "liverecsync-agent" || helper_name == "liverecsync-agent.exe");
+    // Production Agent spawns the task-log keeper as the parent of FFmpeg. It owns
+    // the bounded rolling stderr file and survives Agent hot upgrades. Unit-test
+    // harness binaries do not implement hidden modes, so they use FFmpeg directly.
+    let (mut child, pid) = if use_log_helper {
+        let mut cmd = Command::new(&helper);
+        cmd.arg("__task-log").arg(log_path).arg("--").arg(&ffmpeg).args(&args)
+            .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+        for var in ["HTTP_PROXY","HTTPS_PROXY","ALL_PROXY","http_proxy","https_proxy","all_proxy"] {
+            cmd.env_remove(var);
+        }
+        let mut child = cmd.spawn().map_err(|e| format!("启动 FFmpeg 失败：{e}"))?;
+        let stdout = child.stdout.take().ok_or_else(|| "FFmpeg 日志进程未返回 PID".to_string())?;
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        let read = tokio::time::timeout(Duration::from_secs(10), reader.read_line(&mut line)).await;
+        let parsed = match read {
+            Ok(Ok(n)) if n > 0 => {
+                let trimmed = line.trim().to_string();
+                trimmed.strip_prefix("PID ").and_then(|s| s.trim().parse::<u32>().ok())
+            }
+            _ => None,
+        };
+        match parsed {
+            Some(pid) => (child, pid),
+            None => {
+                let _ = child.start_kill();
+                return Err("FFmpeg 日志进程未返回有效 PID".into());
+            }
+        }
+    } else {
+        let log_file = fs::OpenOptions::new().create(true).append(true).open(log_path)
+            .map_err(|e| format!("打开任务日志失败：{e}"))?;
+        let mut cmd = Command::new(&ffmpeg);
+        cmd.args(&args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::from(log_file));
+        for var in ["HTTP_PROXY","HTTPS_PROXY","ALL_PROXY","http_proxy","https_proxy","all_proxy"] {
+            cmd.env_remove(var);
+        }
+        let child = cmd.spawn().map_err(|e| format!("启动 FFmpeg 失败：{e}"))?;
+        let pid = child.id().ok_or_else(|| "无法取得 FFmpeg PID".to_string())?;
+        (child, pid)
+    };
+    let start_ticks = proc_start_ticks(pid);
     {
         let mut tasks = state.tasks.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(task) = tasks.get_mut(task_id) {
             task.view.status = "recording".into();
             task.view.updated_at = Utc::now().timestamp();
-            task.view.ffmpeg_pid = pid;
+            task.view.ffmpeg_pid = Some(pid);
             task.view.ffmpeg_start_ticks = start_ticks;
         }
     }
@@ -1333,12 +1395,13 @@ async fn run_ffmpeg_task(
         }
         if stop_requested.load(Ordering::SeqCst) && !send_stop {
             send_stop = true;
-            signal_int(pid);
+            signal_int(Some(pid));
             signalled_at = Some(Instant::now());
         }
         if !send_stop {
             let free = fs2::available_space(task_dir).unwrap_or(0);
-            if free < cfg.min_free_bytes {
+            let required_free = cfg.min_free_bytes.saturating_add(cfg.reserve_bytes);
+            if free < required_free {
                 let mut r = stop_reason.lock().unwrap_or_else(|e| e.into_inner());
                 if r.is_none() {
                     *r = Some("disk_low".into());
@@ -1361,7 +1424,8 @@ async fn run_ffmpeg_task(
         }
         if let Some(t) = signalled_at {
             if t.elapsed() >= Duration::from_secs(15) {
-                let _ = child.start_kill();
+                #[cfg(unix)]
+                unsafe { libc::kill(pid as i32, libc::SIGKILL); }
                 let mut r = stop_reason.lock().unwrap_or_else(|e| e.into_inner());
                 if r.as_deref() == Some("stopped") || r.is_none() {
                     *r = Some("forced_kill".into());
@@ -1371,10 +1435,7 @@ async fn run_ffmpeg_task(
         tokio::time::sleep(Duration::from_millis(350)).await;
     }
 
-    let stderr_tail = {
-        let raw = fs::read_to_string(log_path).unwrap_or_default();
-        raw.lines().rev().take(20).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join(" | ")
-    };
+    let stderr_tail = crate::log_utils::tail_text(log_path, 20, 256 * 1024).0.join(" | ");
     for (seq, path) in list_segment_files(task_dir) {
         if known.insert(seq) {
             if let Ok(meta) = probe_segment(cfg, &state.paths, &path, seq).await {

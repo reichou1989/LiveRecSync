@@ -1,5 +1,35 @@
 use super::*;
 
+fn build_create_request(
+    task_id: &str,
+    host: &RemoteHost,
+    settings: &crate::models::Settings,
+    resolution: &RoomResolution,
+) -> Result<CreateTaskRequest, AgentCallError> {
+    let Some(stream) = resolution.stream.as_ref() else {
+        return Err(AgentCallError { status: None, code: "no_stream".into(), message: "无可用直播流".into() });
+    };
+    Ok(CreateTaskRequest {
+        task_id: task_id.to_string(),
+        stream_url: stream.url.clone(),
+        protocol: RemoteManager::protocol_string(&stream.protocol),
+        headers: stream.headers.clone(),
+        segment_secs: settings.remote_segment_minutes.saturating_mul(60).max(1),
+        min_free_bytes: gb_to_bytes(host.min_free_gb),
+        reserve_bytes: RESERVED_SEGMENT_BYTES,
+    })
+}
+
+fn attempt_status_from_agent(status: &str) -> AttemptStatus {
+    match status {
+        "starting" => AttemptStatus::Starting,
+        "recording" => AttemptStatus::Recording,
+        "stopping" => AttemptStatus::Recording,
+        "failed" => AttemptStatus::Failed,
+        _ => AttemptStatus::Ended,
+    }
+}
+
 impl RemoteManager {
 
     pub(crate) async fn find_reusable_session(&self, room_id: u64) -> Option<RemoteSession> {
@@ -112,9 +142,6 @@ impl RemoteManager {
         room: &Room,
         resolution: &RoomResolution,
     ) -> Result<String, AgentCallError> {
-        let Some(stream) = resolution.stream.as_ref() else {
-            return Err(AgentCallError { status: None, code: "no_stream".into(), message: "无可用直播流".into() });
-        };
         let (client, host, _) = self.client_for_host(host_id).await.map_err(|e| AgentCallError {
             status: None,
             code: "tunnel".into(),
@@ -122,15 +149,7 @@ impl RemoteManager {
         })?;
         let settings = state.settings.read().await.clone();
         let task_id = uuid::Uuid::new_v4().simple().to_string();
-        let req = CreateTaskRequest {
-            task_id: task_id.clone(),
-            stream_url: stream.url.clone(),
-            protocol: Self::protocol_string(&stream.protocol),
-            headers: stream.headers.clone(),
-            segment_secs: settings.remote_segment_minutes.saturating_mul(60).max(1),
-            min_free_bytes: gb_to_bytes(host.min_free_gb),
-            reserve_bytes: RESERVED_SEGMENT_BYTES,
-        };
+        let req = build_create_request(&task_id, &host, &settings, resolution)?;
         let now = now_ts();
         // Persist the intent before talking to the Agent. If the HTTP response is lost after
         // the Agent started FFmpeg, the next poll can still adopt or stop the same task.
@@ -162,45 +181,37 @@ impl RemoteManager {
             })
             .await
             .ok_or_else(|| AgentCallError { status: None, code: "no_session".into(), message: "会话不存在".into() })?;
-        match client.create_task(&req).await {
-            Ok(_) => {}
-            Err(e) => {
-                let uncertain = e.status.is_none() || e.code == "duplicate_task";
-                if !uncertain {
-                    let msg = e.to_string();
+        // Ambiguous create results are resolved with the SAME task id. The Agent
+        // treats create_task as idempotent, so a delayed original request and these
+        // retries can never launch a second FFmpeg. Never mark failed from a single
+        // immediate 404: the original request may still be in flight.
+        let mut confirmed = false;
+        let mut last_note = String::new();
+        for round in 0..3u32 {
+            match client.create_task(&req).await {
+                Ok(created) => {
+                    let status = attempt_status_from_agent(&created.task.status);
                     let tid = task_id.clone();
+                    let agent_status = created.task.status.clone();
                     self.mutate_session(session_id, |s| {
                         if let Some(a) = s.attempts.iter_mut().find(|a| a.task_id == tid) {
-                            a.final_seq_known = true;
-                            a.ended_at = Some(now_ts());
-                            a.status = AttemptStatus::Failed;
-                            a.last_error = Some(msg);
-                        }
-                    })
-                    .await;
-                    return Err(e);
-                }
-                match client.task(&task_id).await {
-                    Ok(view) => {
-                        let tid = task_id.clone();
-                        self.mutate_session(session_id, |s| {
-                            if let Some(a) = s.attempts.iter_mut().find(|a| a.task_id == tid) {
-                                a.last_agent_status = view.status.clone();
-                                if a.status != AttemptStatus::HandedOver {
-                                    a.status = match view.status.as_str() {
-                                        "starting" => AttemptStatus::Starting,
-                                        "recording" => AttemptStatus::Recording,
-                                        "stopping" => AttemptStatus::Recording,
-                                        "failed" => AttemptStatus::Failed,
-                                        _ => AttemptStatus::Ended,
-                                    };
-                                }
+                            a.last_agent_status = agent_status;
+                            a.last_error = None;
+                            if a.status != AttemptStatus::HandedOver {
+                                a.status = status;
                             }
-                        })
-                        .await;
-                    }
-                    Err(qe) if qe.code == "not_found" => {
+                        }
+                    }).await;
+                    confirmed = true;
+                    break;
+                }
+                Err(e) => {
+                    let uncertain = e.status.is_none() || matches!(e.code.as_str(), "duplicate_task" | "bad_json");
+                    if !uncertain {
                         let msg = e.to_string();
+                        if e.code == "disk_low" {
+                            self.update_runtime(host_id, |rt| rt.disk_low_blocked = true).await;
+                        }
                         let tid = task_id.clone();
                         self.mutate_session(session_id, |s| {
                             if let Some(a) = s.attempts.iter_mut().find(|a| a.task_id == tid) {
@@ -209,23 +220,55 @@ impl RemoteManager {
                                 a.status = AttemptStatus::Failed;
                                 a.last_error = Some(msg);
                             }
-                        })
-                        .await;
+                        }).await;
                         return Err(e);
                     }
-                    Err(_) => {
-                        // Still uncertain: keep the attempt active and let the background pull
-                        // loop resolve it instead of starting a duplicate task on another host.
-                        let tid = task_id.clone();
-                        self.mutate_session(session_id, |s| {
-                            if let Some(a) = s.attempts.iter_mut().find(|a| a.task_id == tid) {
-                                a.last_error = Some("启动结果确认中，等待后台查询".into());
-                            }
-                        })
-                        .await;
+                    last_note = format!("创建结果确认中（同一任务号重试 {}）：{e}", round + 1);
+                    match client.task(&task_id).await {
+                        Ok(view) => {
+                            let tid = task_id.clone();
+                            let status = attempt_status_from_agent(&view.status);
+                            let agent_status = view.status.clone();
+                            self.mutate_session(session_id, |s| {
+                                if let Some(a) = s.attempts.iter_mut().find(|a| a.task_id == tid) {
+                                    a.last_agent_status = agent_status;
+                                    a.last_error = None;
+                                    if a.status != AttemptStatus::HandedOver {
+                                        a.status = status;
+                                    }
+                                }
+                            }).await;
+                            confirmed = true;
+                            break;
+                        }
+                        Err(qe) if qe.code == "not_found" => {
+                            last_note = format!("创建确认中（第 {} 次查询暂未找到，稍后原号重试）", round + 1);
+                        }
+                        Err(qe) => {
+                            last_note = format!("创建确认中（查询失败：{qe}）");
+                        }
+                    }
+                    if round < 2 {
+                        tokio::time::sleep(Duration::from_millis(300 * (round as u64 + 1))).await;
                     }
                 }
             }
+        }
+        if !confirmed {
+            let note = last_note.clone();
+            let tid = task_id.clone();
+            self.mutate_session(session_id, |s| {
+                if let Some(a) = s.attempts.iter_mut().find(|a| a.task_id == tid) {
+                    a.last_error = Some(note);
+                    a.last_agent_status = "confirming".into();
+                }
+            }).await;
+            append_room_log(
+                &state.paths.room_log(room.id),
+                &format!("远程任务创建确认中：host={} task={} session={}（不创建第二个任务）", host.name, task_id, session_id),
+            );
+            self.session_notify.notify_waiters();
+            return Ok(task_id);
         }
         self.update_runtime(host_id, |rt| rt.last_assign_ms = now_ts() * 1000).await;
         state
@@ -461,6 +504,76 @@ impl RemoteManager {
             if let Some(attempt) = active_attempt {
                 prev_active_task = Some(attempt.task_id.clone());
                 excluded.clear();
+                // Creation was ambiguous on the first call. Keep resending/querying the
+                // SAME task id until the Agent gives a definite answer; never start a
+                // second task because that is how untracked duplicate recordings occur.
+                if attempt.status == AttemptStatus::Starting || attempt.last_agent_status == "confirming" {
+                    let result = match (self.client_for_host(&attempt.host_id).await, self.host_by_id(&attempt.host_id).await) {
+                        (Ok((client, _, _)), Some(host)) => {
+                            let settings = state.settings.read().await.clone();
+                            match build_create_request(&attempt.task_id, &host, &settings, &resolution) {
+                                Ok(req) => client.create_task(&req).await,
+                                Err(e) => Err(e),
+                            }
+                        }
+                        _ => Err(AgentCallError { status: None, code: "transport".into(), message: "等待 Agent 连接".into() }),
+                    };
+                    match result {
+                        Ok(created) => {
+                            let tid = attempt.task_id.clone();
+                            let agent_status = created.task.status.clone();
+                            let next_status = attempt_status_from_agent(&agent_status);
+                            self.mutate_session(&session_id, |s| {
+                                if let Some(a) = s.attempts.iter_mut().find(|a| a.task_id == tid) {
+                                    a.last_agent_status = agent_status;
+                                    a.last_error = None;
+                                    if a.status != AttemptStatus::HandedOver {
+                                        a.status = next_status;
+                                    }
+                                }
+                            }).await;
+                            state.set_runtime(room.id, |rt| {
+                                rt.status = if created.task.status == "recording" { RoomPhase::Recording.as_str() } else { RoomPhase::Resolving.as_str() }.into();
+                                rt.is_live = created.task.status == "recording";
+                                rt.notice = Some(format!("远程任务创建确认中 · {}", attempt.host_name));
+                                rt.remote_phase = Some("creating".into());
+                            }).await;
+                        }
+                        Err(e) if e.status.is_some() && !matches!(e.code.as_str(), "duplicate_task" | "bad_json") => {
+                            let msg = e.to_string();
+                            if e.code == "disk_low" {
+                                self.update_runtime(&attempt.host_id, |rt| rt.disk_low_blocked = true).await;
+                            }
+                            let tid = attempt.task_id.clone();
+                            self.mutate_session(&session_id, |s| {
+                                if let Some(a) = s.attempts.iter_mut().find(|a| a.task_id == tid) {
+                                    a.final_seq_known = true;
+                                    a.ended_at = Some(now_ts());
+                                    a.status = AttemptStatus::Failed;
+                                    a.last_error = Some(msg);
+                                }
+                            }).await;
+                            continue;
+                        }
+                        Err(e) => {
+                            let tid = attempt.task_id.clone();
+                            let note = format!("创建结果确认中（同一任务号继续重试）：{e}");
+                            self.mutate_session(&session_id, |s| {
+                                if let Some(a) = s.attempts.iter_mut().find(|a| a.task_id == tid) {
+                                    a.last_error = Some(note);
+                                    a.last_agent_status = "confirming".into();
+                                }
+                            }).await;
+                            let _ = &control.wake;
+                            tokio::select! {
+                                _ = tokio::time::sleep(Duration::from_millis(700)) => {}
+                                _ = stop_rx.changed() => {}
+                                _ = control.wake.notified() => {}
+                            }
+                            continue;
+                        }
+                    }
+                }
                 // Keep the room runtime in sync with the actual remote task. This covers
                 // reattaching to a persisted session after an app restart/upgrade; task
                 // health is tracked via the Agent, without polling the platform again.

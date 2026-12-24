@@ -3,6 +3,7 @@ use super::*;
 impl RemoteManager {
 
     pub(crate) async fn maintenance_loop(self: Arc<Self>) {
+        let mut reconcile_tick = 0u32;
         loop {
             if self.shutdown.load(Ordering::SeqCst) {
                 break;
@@ -17,6 +18,25 @@ impl RemoteManager {
                 .unwrap_or_else(|e| e.into_inner())
                 .retain(|_, v| Arc::strong_count(v) > 1);
             self.check_offline_fallbacks().await;
+            reconcile_tick = reconcile_tick.wrapping_add(1);
+            if reconcile_tick % 12 == 0 {
+                let now = now_ts();
+                let host_ids: Vec<String> = self.hosts.read().await.iter()
+                    .filter(|h| h.enabled && !h.deletion_requested)
+                    .map(|h| h.id.clone())
+                    .collect();
+                for hid in host_ids {
+                    let due = {
+                        let map = self.runtime.read().await;
+                        map.get(&hid).map(|rt| now.saturating_sub(rt.last_reconcile_ms) >= 10).unwrap_or(true)
+                    };
+                    if due {
+                        self.update_runtime(&hid, |rt| rt.last_reconcile_ms = now).await;
+                        let manager = self.clone();
+                        tokio::spawn(async move { manager.reconcile_agent_tasks(&hid).await; });
+                    }
+                }
+            }
             self.finalize_pending_deletions().await;
             let (pull_ids, merge_ids): (Vec<String>, Vec<String>) = {
                 let sessions = self.sessions.read().await;

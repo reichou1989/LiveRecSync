@@ -344,10 +344,7 @@ struct LogsQuery {
 }
 
 fn tail_file(path: &std::path::Path, limit: usize) -> Vec<String> {
-    let Ok(raw) = std::fs::read_to_string(path) else { return Vec::new() };
-    let all: Vec<String> = raw.lines().map(str::to_string).collect();
-    let start = all.len().saturating_sub(limit);
-    all[start..].to_vec()
+    crate::log_utils::tail_text(path, limit.clamp(1, 2000), 512 * 1024).0
 }
 
 async fn logs(

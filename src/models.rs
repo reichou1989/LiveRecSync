@@ -4,6 +4,8 @@ use serde::{Deserialize, Serialize};
 
 pub const APP_NAME: &str = "liverecsync";
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+/// Remote Agent is versioned and released independently from the NAS app.
+pub const AGENT_VERSION: &str = "1.2.0";
 
 /// How a live room is recorded: locally by this app, or dispatched to remote hosts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]

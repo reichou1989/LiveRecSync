@@ -335,6 +335,9 @@ async fn local_orchestrator_pulls_acks_and_archives_remote_session() {
         attempts: 0,
         last_error: None,
         missing_reason: None,
+        integrity_failures: 0,
+        no_progress_failures: 0,
+        next_retry_at: None,
     };
     manager
         .mutate_session(&session_id, |s| {
