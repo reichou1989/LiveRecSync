@@ -29,6 +29,68 @@ pub struct AgentHealth {
     pub max_recordings: u32,
     pub task_ids: Vec<String>,
     pub metrics: HostSystemMetrics,
+    #[serde(default)]
+    pub quarantine_pending_segments: u32,
+    #[serde(default)]
+    pub quarantine_pending_bytes: u64,
+    #[serde(default)]
+    pub quarantine_earliest_deadline: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct SegmentQuarantineInfo {
+    /// pending_review, resolved
+    pub state: String,
+    pub reason: String,
+    #[serde(default)]
+    pub message: String,
+    pub reported_at: i64,
+    pub deadline: i64,
+    #[serde(default)]
+    pub auto_attempts: u32,
+    #[serde(default)]
+    pub integrity_failures: u32,
+    #[serde(default)]
+    pub no_progress_failures: u32,
+    #[serde(default)]
+    pub resolved_at: Option<i64>,
+    #[serde(default)]
+    pub resolution: Option<String>,
+}
+
+pub const QUARANTINE_REVIEW_DAYS: i64 = 7;
+
+/// One read-only observation in the lightweight health self-check. `warn` also
+/// covers facts that cannot be verified safely (for example a firewall rule in
+/// a restricted environment); it must not be presented as a hard failure.
+#[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct SelfCheckItem {
+    pub id: String,
+    pub label: String,
+    /// ok | warn | error
+    pub status: String,
+    pub detail: String,
+    #[serde(default)]
+    pub hint: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct SelfCheckGroup {
+    pub id: String,
+    pub title: String,
+    /// ok | warn | error
+    pub status: String,
+    pub items: Vec<SelfCheckItem>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+pub struct AgentSelfCheckReport {
+    pub ok: bool,
+    pub agent_version: String,
+    pub generated_at: i64,
+    pub groups: Vec<SelfCheckGroup>,
+    #[serde(default)]
+    pub summary: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -42,6 +104,17 @@ pub struct CreateTaskRequest {
     pub segment_secs: u64,
     pub min_free_bytes: u64,
     pub reserve_bytes: u64,
+    /// Optional display-only context supplied by the controller. Older agents ignore it.
+    #[serde(default)]
+    pub room_id: String,
+    #[serde(default)]
+    pub platform: String,
+    #[serde(default)]
+    pub room_key: String,
+    #[serde(default)]
+    pub anchor_name: String,
+    #[serde(default)]
+    pub display_name: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
@@ -61,6 +134,10 @@ pub struct SegmentMeta {
     pub destroyed: bool,
     #[serde(default)]
     pub destroy_reason: Option<String>,
+    /// Set only by an authenticated App controller report after automatic retries
+    /// are exhausted. Kept separate from successful `acked` / user `destroyed`.
+    #[serde(default)]
+    pub quarantine: Option<SegmentQuarantineInfo>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -92,6 +169,16 @@ pub struct AgentTaskView {
     pub ffmpeg_pid: Option<u32>,
     #[serde(default)]
     pub ffmpeg_start_ticks: Option<u64>,
+    #[serde(default)]
+    pub room_id: String,
+    #[serde(default)]
+    pub platform: String,
+    #[serde(default)]
+    pub room_key: String,
+    #[serde(default)]
+    pub anchor_name: String,
+    #[serde(default)]
+    pub display_name: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -143,12 +230,6 @@ pub struct AgentConfigApply {
 pub struct AgentConfigAck {
     pub ok: bool,
     pub revision: u64,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct AgentLogsView {
-    pub ok: bool,
-    pub lines: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

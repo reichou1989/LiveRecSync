@@ -17,7 +17,78 @@ pub(crate) enum MergeStep {
     Finish(SessionStatus, Option<String>),
 }
 
+/// Distinct task owners of a merge group's global sequences, with each task's Agent-local
+/// (`agent_seq`) and global sequences. Falls back to the session's attempts (empty sequence
+/// lists) when segment metadata is already gone so a merge failure stays attributable.
+fn merge_group_owners(sess: &RemoteSession, group: &[u32]) -> Vec<(String, String, Vec<u32>, Vec<u32>)> {
+    let mut out: Vec<(String, String, Vec<u32>, Vec<u32>)> = Vec::new();
+    for seq in group {
+        let Some(seg) = sess.segments.get(seq) else { continue };
+        if let Some(x) = out.iter_mut().find(|x| x.0.as_str() == seg.task_id.as_str()) {
+            x.2.push(seg.agent_seq);
+            x.3.push(*seq);
+        } else {
+            out.push((seg.task_id.clone(), seg.host_id.clone(), vec![seg.agent_seq], vec![*seq]));
+        }
+    }
+    if out.is_empty() {
+        for a in &sess.attempts {
+            if !a.task_id.is_empty() && !out.iter().any(|x| x.0.as_str() == a.task_id.as_str()) {
+                out.push((a.task_id.clone(), a.host_id.clone(), Vec::new(), Vec::new()));
+            }
+        }
+    }
+    out.retain(|x| !x.0.is_empty());
+    out
+}
+
 impl RemoteManager {
+
+    /// Append a completion/failure summary under every task that belongs to this session
+    /// (attempts first, then any task only still referenced by a segment). Called once when
+    /// the merge pipeline reaches a terminal state.
+    async fn record_session_finish(&self, s: &RemoteSession, status: SessionStatus) {
+        let mut targets: Vec<(String, String)> = Vec::new();
+        for a in &s.attempts {
+            if !a.task_id.is_empty() && !targets.iter().any(|x| x.0.as_str() == a.task_id.as_str()) {
+                targets.push((a.task_id.clone(), a.host_id.clone()));
+            }
+        }
+        for seg in s.segments.values() {
+            if !seg.task_id.is_empty() && !targets.iter().any(|x| x.0.as_str() == seg.task_id.as_str()) {
+                targets.push((seg.task_id.clone(), seg.host_id.clone()));
+            }
+        }
+        if targets.is_empty() { return; }
+        let missing: Vec<u32> = s.missing_segments.iter().map(|m| m.global_seq).collect();
+        let elapsed_sec = s.ended_at.unwrap_or_else(now_ts).saturating_sub(s.started_at).max(0);
+        let failed = status == SessionStatus::Failed;
+        for (task_id, host_id) in &targets {
+            let details = serde_json::json!({
+                "session_id": &s.id, "host_id": host_id, "status": if failed { "failed" } else { "completed" },
+                "incomplete": s.incomplete, "missing_segments": &missing,
+                "downloaded_segments": s.stats.downloaded_segments, "merged_parts": s.stats.merged_parts,
+                "merged_bytes": s.stats.merged_bytes, "discarded_segments": s.stats.discarded_segments,
+                "handed_over": s.handed_over, "local_fallback_active": s.local_fallback_active,
+                "end_reason": &s.end_reason, "elapsed_sec": elapsed_sec, "attempts": s.attempts.len(),
+                "recording_ids": &s.created_remote_recording_ids,
+            });
+            if failed {
+                let reason = s.last_error.as_deref().unwrap_or(if s.incomplete { "存在缺失分段且未生成可合并内容" } else { "未生成可合并内容" });
+                let message = format!("远程会话失败：未生成可合并的 MP4（已下载校验 {} 段，丢弃 {} 段，缺失 {} 段）；原因：{reason}", s.stats.downloaded_segments, s.stats.discarded_segments, missing.len());
+                self.append_controller_event(task_id, "error", "session_failed", &message, Some(details)).await;
+            } else {
+                let mut message = if s.stats.merged_parts == 0 {
+                    format!("远程会话完成：没有需要合并的分段（已下载校验 {} 段，丢弃 {} 段，缺失 {} 段）", s.stats.downloaded_segments, s.stats.discarded_segments, missing.len())
+                } else {
+                    format!("远程会话完成：已生成 {} 个 MP4，共 {} 字节（已拉回校验 {} 段，丢弃 {} 段，缺失 {} 段）", s.stats.merged_parts, s.stats.merged_bytes, s.stats.downloaded_segments, s.stats.discarded_segments, missing.len())
+                };
+                if s.incomplete { message.push_str("；存在缺失分段，输出标记为不完整"); }
+                if s.handed_over { message.push_str(if s.local_fallback_active { "；已交接本地兜底录制" } else { "；会话已交接（本地兜底当前未激活）" }); }
+                self.append_controller_event(task_id, "info", "session_completed", &message, Some(details)).await;
+            }
+        }
+    }
 
     /// Local MP4 grouping/merge pipeline. It consumes only locally verified files and never
     /// waits for remote ACK/deletion or for future segments once the configured duration target
@@ -31,10 +102,20 @@ impl RemoteManager {
                 MergeStep::Wait => break,
                 MergeStep::NotFound => break,
                 MergeStep::Finish(status, err) => {
+                    let mut already_finished = false;
                     self.mutate_session(session_id, |s| {
+                        already_finished = matches!(s.status, SessionStatus::Completed | SessionStatus::Failed);
                         s.status = status;
                         s.ended_at = Some(now_ts());
-                        s.local_fallback_active = false;
+                        // `Completed` only means the remote side has no more work to pull,
+                        // merge or clean. A handed-over session can be remotely complete
+                        // while the room is still actively recording in local fallback;
+                        // that ownership is released only by clear_room_fallback (offline,
+                        // disable, delete, engine pause). Clearing it here caused false
+                        // "stopping/finalizing" labels and broke restart recovery.
+                        if !s.handed_over {
+                            s.local_fallback_active = false;
+                        }
                         if let Some(e) = err {
                             s.last_error = Some(e);
                         }
@@ -45,19 +126,58 @@ impl RemoteManager {
                             let _ = tokio::fs::remove_dir_all(&s.staging_dir).await;
                         }
                     }
+                    if !already_finished {
+                        if let Some(finished) = self.session_by_id(session_id).await {
+                            self.record_session_finish(&finished, status).await;
+                        }
+                    }
                     self.session_notify.notify_waiters();
                     break;
                 }
                 MergeStep::MergeNow => {
                     if let Err(e) = self.merge_current_group(&state, session_id).await {
                         let room_id = self.session_by_id(session_id).await.map(|s| s.room_id);
-                        self.mutate_session(session_id, |s| {
+                        let failure = self.mutate_session(session_id, |s| {
+                            let old_error = s.last_error.clone();
+                            let old_attempt_at = s.last_merge_attempt_at;
+                            let group = s.current_group.clone();
+                            let part = s.next_part;
+                            let owners = merge_group_owners(s, &group);
+                            let incomplete = s.incomplete;
+                            let missing: Vec<u32> = s.missing_segments.iter().map(|m| m.global_seq).collect();
+                            let sid = s.id.clone();
                             s.last_error = Some(e.clone());
                             s.last_merge_attempt_at = now_ts();
+                            // Same error on the 15s retry (and this is a real retry of a
+                            // previously recorded failure): do not append an identical event.
+                            if old_error.as_deref() == Some(e.as_str()) && old_attempt_at > 0 {
+                                return None;
+                            }
+                            Some((owners, group, part, incomplete, missing, sid))
                         })
-                        .await;
+                        .await
+                        .flatten();
                         if let Some(rid) = room_id {
                             append_room_log(&state.paths.room_log(rid), &format!("远程合并失败：{e}"));
+                        }
+                        if let Some((owners, group, part, incomplete, missing, sid)) = failure {
+                            let group_list = group.iter().map(|n| format!("#{n}")).collect::<Vec<_>>().join("、");
+                            for (task_id, host_id, agent_seqs, global_seqs) in &owners {
+                                let agent_list = agent_seqs.iter().map(|n| format!("#{n}")).collect::<Vec<_>>().join("、");
+                                let message = if agent_seqs.is_empty() {
+                                    format!("合并组（全局段 {group_list}）合并失败（part {part:03}）：{e}；后续会自动重试，相同错误不重复记录")
+                                } else {
+                                    format!("分段 {agent_list} 所在合并组（全局段 {group_list}）合并失败（part {part:03}）：{e}；后续会自动重试，相同错误不重复记录")
+                                };
+                                let mut details = serde_json::json!({
+                                    "session_id": &sid, "host_id": host_id, "part": part, "group": &group,
+                                    "segments": agent_seqs, "global_seqs": global_seqs,
+                                    "incomplete": incomplete, "missing_segments": &missing,
+                                });
+                                if let Some(first) = agent_seqs.first() { details["segment"] = serde_json::json!(*first); }
+                                if let Some(first) = global_seqs.first() { details["global_seq"] = serde_json::json!(*first); }
+                                self.append_controller_event(task_id, "error", "merge_failed", &message, Some(details)).await;
+                            }
                         }
                         break;
                     }
@@ -228,7 +348,8 @@ impl RemoteManager {
             fingerprint: first_fp.clone(),
             expected_duration_sec: expected_duration,
         };
-        let merged = if final_path.exists() {
+        let adopted_existing = final_path.exists();
+        let merged = if adopted_existing {
             // A previous run may have finished the MP4 and crashed before recording the result.
             // Only adopt an existing file when the journal and its media checks match exactly.
             let saved: Option<MergeJournal> = tokio::fs::read(&journal_path)
@@ -325,7 +446,8 @@ impl RemoteManager {
         let output = merged.output_path.display().to_string();
         let size = merged.size_bytes;
         let rid = format!("remote-{}-{part:03}", sess.id);
-        self.mutate_session(session_id, |s| {
+        let (owners, incomplete, missing) = self.mutate_session(session_id, |s| {
+            let owners = merge_group_owners(s, &group);
             for seq in &group {
                 let acked = s.segments.get(seq).map(|x| x.remote_acked).unwrap_or(true);
                 if acked {
@@ -344,11 +466,13 @@ impl RemoteManager {
             s.next_part += 1;
             s.stats.merged_parts += 1;
             s.stats.merged_bytes += size;
-            s.created_remote_recording_ids.push(rid);
+            s.created_remote_recording_ids.push(rid.clone());
             s.last_error = None;
             s.last_merge_attempt_at = 0;
+            (owners, s.incomplete, s.missing_segments.iter().map(|m| m.global_seq).collect::<Vec<u32>>())
         })
-        .await;
+        .await
+        .unwrap_or_default();
         for p in paths {
             let _ = tokio::fs::remove_file(p).await;
         }
@@ -362,6 +486,28 @@ impl RemoteManager {
                 merge_started.elapsed().as_secs_f64()
             ),
         );
+        let elapsed_ms = merge_started.elapsed().as_millis() as u64;
+        let group_list = group.iter().map(|n| format!("#{n}")).collect::<Vec<_>>().join("、");
+        for (task_id, host_id, agent_seqs, global_seqs) in &owners {
+            let agent_list = agent_seqs.iter().map(|n| format!("#{n}")).collect::<Vec<_>>().join("、");
+            let mut message = if agent_seqs.is_empty() {
+                format!("合并组（全局段 {group_list}）已生成 part {part:03}：输出 {output}，大小 {size} 字节，时长 {:.2} 秒", merged.duration_sec)
+            } else {
+                format!("分段 {agent_list} 已合并为 part {part:03}（合并组全局段 {group_list}）：输出 {output}，大小 {size} 字节，时长 {:.2} 秒", merged.duration_sec)
+            };
+            if adopted_existing { message.push_str("；复用已存在且核对一致的合并输出"); }
+            if incomplete { message.push_str("；会话不完整（存在缺失分段）"); }
+            let mut details = serde_json::json!({
+                "session_id": &sess.id, "host_id": host_id, "part": part, "group": &group,
+                "segments": agent_seqs, "global_seqs": global_seqs,
+                "output_path": &output, "bytes": size, "duration_sec": merged.duration_sec,
+                "incomplete": incomplete, "missing_segments": &missing,
+                "elapsed_ms": elapsed_ms, "adopted_existing": adopted_existing, "recording_id": &rid,
+            });
+            if let Some(first) = agent_seqs.first() { details["segment"] = serde_json::json!(*first); }
+            if let Some(first) = global_seqs.first() { details["global_seq"] = serde_json::json!(*first); }
+            self.append_controller_event(task_id, "info", "merged", &message, Some(details)).await;
+        }
         self.session_notify.notify_waiters();
         Ok(())
     }

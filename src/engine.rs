@@ -48,7 +48,7 @@ pub struct RoomControl {
 }
 
 impl RoomControl {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let (stop_tx, _) = watch::channel(false);
         Self {
             wake: Notify::new(),
@@ -126,6 +126,10 @@ pub struct AppState {
     /// periodic workers, manual "check now" and remote supervisors. Never held while recording.
     pub(crate) detection_gate: Arc<DetectionGate>,
     pub remote: Arc<RemoteManager>,
+    /// Independent notification hub shared by every App module.
+    pub notifications: Arc<crate::notifications::NotificationService>,
+    /// Persisted first-run guide state (missing state file => show guide).
+    pub onboarding: Arc<crate::onboarding::OnboardingService>,
     pub state_revision: AtomicU64,
 }
 
@@ -141,6 +145,7 @@ impl AppState {
     pub async fn init(paths: AppPaths) -> Result<Arc<Self>> {
         let store = Store::load_or_create(paths.clone())?;
         let settings = store.load_settings();
+        crate::log_utils::configure_app_log_policy(&settings);
         let secret_map = store.load_secret_map();
         let credentials = Store::credentials_from_map(&secret_map);
         let http_direct = build_http_client(None)?;
@@ -170,6 +175,10 @@ impl AppState {
         let threshold = gb_to_bytes(settings.min_free_gb);
         let detection_limit = settings.detection_concurrency.max(1) as usize;
         let remote = RemoteManager::new(&paths).map_err(|e| anyhow::anyhow!(e))?;
+        let notifications = crate::notifications::NotificationService::load_or_create(&paths.data_dir)
+            .map_err(|e| anyhow::anyhow!(e))?;
+        let onboarding = crate::onboarding::OnboardingService::load_or_create(&paths.data_dir)
+            .map_err(|e| anyhow::anyhow!(e))?;
         let state = Arc::new(Self {
             paths: paths.clone(),
             store,
@@ -197,6 +206,8 @@ impl AppState {
             translation_gate: Arc::new(tokio::sync::Semaphore::new(1)),
             detection_gate: DetectionGate::new(detection_limit),
             remote,
+            notifications,
+            onboarding,
             state_revision: AtomicU64::new(1),
         });
 
@@ -509,29 +520,37 @@ impl AppState {
                     rt.remote_session_id = rui.session_id.clone();
                     rt.remote_phase = rui.phase.clone();
                     rt.remote_pending_segments = rui.pending_segments as u32;
-                rt.remote_queued_seconds = rui.queued_seconds;
-                rt.remote_error = rui.last_error.clone();
-                    rt.stopping = rui.stopping;
-                    if rui.stopping {
-                        rt.status = "stopping".into();
-                        rt.stopping = true;
-                        rt.is_live = false;
+                    rt.remote_queued_seconds = rui.queued_seconds;
+                    rt.remote_error = rui.last_error.clone();
+                    if rui.local_fallback_active && rt.status == RoomPhase::Recording.as_str() {
+                        rt.notice = Some("本机兜底录制中 · 远程暂无可用主机".into());
                     }
-                if rui.remote_recording && room.enabled && !rui.stopping {
-                        // Single source of truth: an active remote task always presents as
-                        // recording, even if the room worker is doing a light platform refresh
-                        // or was reattached after an app restart.
-                        rt.status = RoomPhase::Recording.as_str().into();
-                        rt.is_live = true;
-                        rt.remote_phase = Some("recording".into());
-                        rt.local_fallback_active = false;
-                        rt.error_code = None;
-                        rt.last_error = None;
-                        rt.stopping = false;
-                        rt.notice = Some(match rui.remote_host_name.as_deref() {
-                            Some(host) if !host.is_empty() => format!("远程录制中 · {host}"),
-                            _ => "远程录制中".into(),
-                        });
+                    // Remote draining/recording overlays must not overwrite a room
+                    // owned by local fallback. `run_recording_session` is the sole
+                    // authority for its recording/finalizing/stopping runtime.
+                    if !rui.local_fallback_active {
+                        rt.stopping = rui.stopping;
+                        if rui.stopping {
+                            rt.status = "stopping".into();
+                            rt.stopping = true;
+                            rt.is_live = false;
+                        }
+                        if rui.remote_recording && room.enabled && !rui.stopping {
+                            // Single source of truth: an active remote task always presents as
+                            // recording, even if the room worker is doing a light platform refresh
+                            // or was reattached after an app restart.
+                            rt.status = RoomPhase::Recording.as_str().into();
+                            rt.is_live = true;
+                            rt.remote_phase = Some("recording".into());
+                            rt.local_fallback_active = false;
+                            rt.error_code = None;
+                            rt.last_error = None;
+                            rt.stopping = false;
+                            rt.notice = Some(match rui.remote_host_name.as_deref() {
+                                Some(host) if !host.is_empty() => format!("远程录制中 · {host}"),
+                                _ => "远程录制中".into(),
+                            });
+                        }
                     }
                 } else if room.media.record_mode == RecordMode::Remote {
                     rt.remote_host_id = None;
@@ -1192,6 +1211,7 @@ impl AppState {
         let new_threshold = gb_to_bytes(new_settings.min_free_gb);
         let new_detection_limit = new_settings.detection_concurrency as usize;
         *self.settings.write().await = new_settings;
+        crate::log_utils::configure_app_log_policy(&*self.settings.read().await);
         *self.secrets.write().await = new_secrets;
         *self.credentials.write().await = new_creds;
         *self.http_direct.write().await = new_direct;
@@ -1453,7 +1473,7 @@ impl AppState {
                 let size = progress.get(&rec.id).map(|p| p.load(Ordering::Relaxed));
                 let dur = Some(((now - rec.started_at).max(0)) as f64);
                 let mut view = RecordingView::from_recording(rec, true, size, dur);
-                if runtime.get(&view.recording.room_id).map(|r| r.stopping).unwrap_or(false) {
+                if runtime.get(&view.recording.room_id).map(|r| r.stopping && r.status == "stopping").unwrap_or(false) {
                     view.recording.status = RecordingStatus::Finalizing;
                 }
                 active.push(view);
@@ -1530,7 +1550,7 @@ impl AppState {
             let size = progress.get(&rec.id).map(|p| p.load(Ordering::Relaxed));
             let dur = if active { Some(((now - rec.started_at).max(0)) as f64) } else { None };
             let mut view = RecordingView::from_recording(rec, active, size, dur);
-            if active && runtime.get(&view.recording.room_id).map(|r| r.stopping).unwrap_or(false) {
+            if active && runtime.get(&view.recording.room_id).map(|r| r.stopping && r.status == "stopping").unwrap_or(false) {
                 view.recording.status = RecordingStatus::Finalizing;
             }
             out.push(view);
@@ -1583,19 +1603,18 @@ fn spawn_log_maintenance(state: Arc<AppState>) {
     let weak = Arc::downgrade(&state);
     tokio::spawn(async move {
         loop {
-            tokio::time::sleep(Duration::from_secs(3600)).await;
+            // Frequent enough that externally written files (launcher/system
+            // process output) obey the policy promptly; append_line writers rotate immediately.
+            tokio::time::sleep(Duration::from_secs(30)).await;
             let Some(state) = weak.upgrade() else { break };
             if state.shutting_down.load(Ordering::SeqCst) { break; }
             let settings = state.settings.read().await.clone();
-            let keep = settings.log_keep_files;
-            let days = settings.log_max_days;
-            let max_bytes = settings.log_max_bytes_mb.saturating_mul(1024 * 1024);
+            let policy = crate::log_utils::AppLogPolicy::from_settings(&settings);
             if let Ok(entries) = fs::read_dir(&state.paths.logs_dir) {
                 for entry in entries.flatten() {
                     let path = entry.path();
                     if path.extension().and_then(|e| e.to_str()) != Some("log") { continue; }
-                    let _ = crate::log_utils::rotate_if_needed(&path, max_bytes, keep);
-                    crate::log_utils::prune_rotated_by_age(&path, days);
+                    crate::log_utils::maintain_local_log(&path, &policy);
                 }
             }
             drop(state);
@@ -2099,7 +2118,7 @@ fn retry_delay(err: &ResolveError, retry: u32, settings: &Settings) -> u64 {
     delay + jitter(delay)
 }
 
-async fn run_recording_session(
+pub(crate) async fn run_recording_session(
     state: &Arc<AppState>,
     room: &Room,
     resolution: &RoomResolution,

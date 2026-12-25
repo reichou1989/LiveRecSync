@@ -78,12 +78,12 @@
       </div>
 
       <div class="grid cols-rec-history mt16">
-        <div class="card rec-panel">
+        <div class="card rec-panel" data-tour="recording-panel">
           <h3>正在录制</h3>
           <div id="recordingList" class="list-scroll home-list"><div class="home-empty">正在读取录制状态…</div></div>
           <div class="muted mt8" id="recordingHint" style="font-size:12.5px"></div>
         </div>
-        <div class="card rec-panel">
+        <div class="card rec-panel" data-tour="history-panel">
           <h3>历史录制</h3>
           <div id="historyList" class="list-scroll home-list"><div class="home-empty">正在读取历史录制…</div></div>
           <div class="muted mt8" id="historyHint" style="font-size:12.5px"></div>
@@ -94,9 +94,55 @@
     <!-- ===================== 直播间 ===================== -->
     <section class="view" id="view-rooms" aria-label="直播间">
       <div id="roomAlerts"></div>
-      <div class="card rooms-bar" id="roomsBar">
-        <h3>添加直播间</h3>
-        <div class="toolbar rooms-add">
+      <div class="card rooms-shell">
+        <div class="rooms-shell-head" id="roomsBar">
+          <div class="toolbar rooms-filter">
+            <span class="rooms-filter-label">筛选</span>
+            <select id="roomFilter" title="按运行状态筛选" aria-label="按运行状态筛选">
+              <option value="">全部状态</option>
+              <option value="recording">录制中</option>
+              <option value="live">开播未录制</option>
+              <option value="offline">未开播</option>
+              <option value="disabled">已暂停</option>
+              <option value="error">异常</option>
+            </select>
+            <select id="roomPlatform" title="按平台筛选" aria-label="按平台筛选">
+              <option value="">全部平台</option>
+            </select>
+            <select id="roomMode" title="按录制方式筛选" aria-label="按录制方式筛选">
+              <option value="">全部录制方式</option>
+              <option value="local">本机录制</option>
+              <option value="remote">远程录制</option>
+            </select>
+            <span class="fill"></span>
+            <span class="muted room-count" id="roomCount"></span>
+            <button class="btn rooms-add-trigger" id="btnOpenAddRoom" type="button" aria-haspopup="dialog" aria-controls="addRoomModal"><span class="rooms-add-plus" aria-hidden="true">＋</span>添加直播间</button>
+          </div>
+        </div>
+        <div class="room-grid-wrap">
+          <div id="roomGrid" class="room-grid"></div>
+          <div class="empty" id="roomEmpty" style="display:none">还没有直播间，点击右侧“添加直播间”开始</div>
+        </div>
+      </div>
+      <p class="muted mt8" id="roomHint" style="font-size:12.5px">提示：一次只能添加一条直播间地址；录制方式在添加时选择，添加后不可修改，如需更改请删除后重新添加。状态每 3 秒自动刷新；画质、启用开关与操作按钮即时生效。</p>
+      <div class="modal-mask add-room-modal" id="addRoomModal" hidden>
+        <div class="modal add-room-dialog" role="dialog" aria-modal="true" aria-labelledby="addRoomDialogTitle">
+          <div class="modal-head">
+            <div class="add-room-heading">
+              <span class="rooms-add-glyph" aria-hidden="true">＋</span>
+              <div><div class="modal-title" id="addRoomDialogTitle">添加直播间</div><div class="muted add-room-sub">粘贴直播间地址，选择画质与录制方式；一次只能添加一条。</div></div>
+            </div>
+            <button class="modal-x" id="btnCloseAddRoom" type="button" aria-label="关闭添加直播间" title="关闭">&times;</button>
+          </div>
+          <div class="add-room-dialog-body">
+          <div class="chips rooms-example-chips rooms-modal-examples">
+            <span class="muted" style="font-size:12.5px">填入示例域名（再补充房间号）：</span>
+            <button class="chip" type="button" data-fill="https://live.douyin.com/" title="填入抖音示例域名，请补充房间号后添加">抖音</button>
+            <button class="chip" type="button" data-fill="https://live.bilibili.com/" title="填入 B站示例域名，请补充房间号后添加">B站</button>
+            <button class="chip" type="button" data-fill="https://play.sooplive.com/" title="填入 SOOP 示例域名，请补充房间号后添加">SOOP</button>
+            <button class="chip" type="button" data-fill="https://www.pandalive.co.kr/play/" title="填入示例域名，请补充房间号后添加">PandaTV</button>
+          </div>
+          <div class="toolbar rooms-add rooms-add-modal">
           <input id="newUrl" type="text" placeholder="粘贴一条直播间地址" aria-label="直播间地址" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" inputmode="url" enterkeyhint="done">
           <select id="newQuality" title="录制画质" aria-label="录制画质">
             <option value="origin">原画</option>
@@ -113,52 +159,20 @@
           <input id="newAlias" type="text" placeholder="备注名（可选）" aria-label="备注名" autocomplete="off" maxlength="100">
           <button class="btn" id="btnAddRoom" type="button">添加</button>
         </div>
-        <div class="chips">
-          <span class="muted" style="font-size:12.5px">填入示例：</span>
-          <button class="chip" type="button" data-fill="https://live.douyin.com/" title="填入抖音示例域名，请补充房间号后添加">抖音</button>
-          <button class="chip" type="button" data-fill="https://live.bilibili.com/" title="填入 B站示例域名，请补充房间号后添加">B站</button>
-          <button class="chip" type="button" data-fill="https://play.sooplive.com/" title="填入 SOOP 示例域名，请补充主播 ID 后添加">SOOP</button>
-          <button class="chip" type="button" data-fill="https://www.pandalive.co.kr/play/" title="填入 PandaTV 示例域名，请补充主播 ID 后添加">PandaTV</button>
-        </div>
+        <div class="add-room-tip muted">添加后可在直播间卡片调整画质、启用或暂停；录制方式添加后不可修改。</div>
         <div id="addResult" class="add-result" aria-live="polite"></div>
-        <div class="toolbar rooms-filter">
-          <span class="muted" style="font-size:12.5px">筛选：</span>
-          <select id="roomFilter" title="按运行状态筛选" aria-label="按运行状态筛选">
-            <option value="">全部状态</option>
-            <option value="recording">录制中</option>
-            <option value="live">开播未录制</option>
-            <option value="offline">未开播</option>
-            <option value="disabled">已暂停</option>
-            <option value="error">异常</option>
-          </select>
-          <select id="roomPlatform" title="按平台筛选" aria-label="按平台筛选">
-            <option value="">全部平台</option>
-          </select>
-          <select id="roomMode" title="按录制方式筛选" aria-label="按录制方式筛选">
-            <option value="">全部录制方式</option>
-            <option value="local">本机录制</option>
-            <option value="remote">远程录制</option>
-          </select>
-          <span class="fill"></span>
-          <span class="muted" id="roomCount" style="font-size:12.5px"></span>
+          </div>
+          <div class="modal-foot add-room-dialog-foot">
+            <span class="muted add-room-foot-tip">示例域名仅用于填入格式，请补全真实直播间地址。</span>
+            <span class="fill"></span>
+            <button class="btn sm ghost" id="btnDoneAddRoom" type="button">关闭</button>
+          </div>
         </div>
       </div>
-
-      <div class="card mt16 room-grid-card">
-        <div id="roomGrid" class="room-grid"></div>
-        <div class="empty" id="roomEmpty" style="display:none">还没有直播间，先在上方添加一个吧</div>
-      </div>
-      <p class="muted mt8" id="roomHint" style="font-size:12.5px">提示：一次只能添加一条直播间地址；录制方式在添加时选择，添加后不可修改，如需更改请删除后重新添加。状态每 3 秒自动刷新；画质、启用开关与操作按钮即时生效。</p>
     </section>
 
     <!-- ===================== 设置 ===================== -->
     <section class="view" id="view-settings" aria-label="设置">
-      <div class="toolbar settings-bar">
-        <span class="muted settings-tip">修改后保存，设置即时生效；进行中的录制在下次分段开始时使用新参数。</span>
-        <span id="settingsDirtyHint" class="settings-dirty" hidden>有未保存的修改</span>
-        <div class="spacer"></div>
-        <button class="btn" id="btnSaveSettings" type="button" disabled>保存修改</button>
-      </div>
       <div id="settingsError" class="alert bad" role="alert" hidden></div>
       <div class="settings-layout">
         <div class="subnav" id="settingsNav" role="tablist" aria-label="设置分组">
@@ -170,8 +184,20 @@
           <button type="button" data-group="logs" role="tab" aria-selected="false">日志与诊断</button>
           <button type="button" data-group="about" role="tab" aria-selected="false">关于</button>
         </div>
-        <div class="card settings-card">
-          <div id="settingsForm"><div class="settings-box"><div class="empty">正在加载设置…</div></div></div>
+        <div class="settings-main">
+          <div class="card settings-card">
+            <div id="settingsForm"><div class="settings-box"><div class="empty">正在加载设置…</div></div></div>
+          </div>
+          <div class="toolbar settings-bar" id="settingsSaveDock" role="region" aria-label="保存设置">
+            <span class="settings-save-glyph" aria-hidden="true">✓</span>
+            <div class="settings-save-copy">
+              <b>修改后请保存</b>
+              <span class="muted settings-tip">设置保存后即时生效；进行中的录制在下次分段开始时使用新参数。</span>
+            </div>
+            <div class="spacer"></div>
+            <span id="settingsDirtyHint" class="settings-dirty" hidden>有未保存的修改</span>
+            <button class="btn settings-save-btn" id="btnSaveSettings" type="button" disabled>保存修改</button>
+          </div>
         </div>
       </div>
     </section>
@@ -244,6 +270,8 @@
     <div class="modal-foot">
       <span class="muted player-name" id="playerName"></span>
       <span class="fill"></span>
+      <button class="btn sm ghost" id="playerReset" type="button" title="恢复默认窗口位置和大小">重置窗口</button>
+      <button class="btn sm ghost" id="playerMax" type="button" aria-pressed="false" title="最大化或还原播放窗口（也可双击标题栏）">最大化</button>
       <a class="btn sm ghost" id="playerDownload" href="#" download>下载文件</a>
     </div>
   </div>
@@ -251,6 +279,7 @@
 
 <div class="toast-wrap" id="toasts" aria-live="polite" aria-atomic="false"></div>
 <div id="lrModalRoot"></div>
+<div id="onboardingRoot" class="onboarding-root" hidden></div>
 
 <script type="module" src="static/boot.js"></script>
 </body>

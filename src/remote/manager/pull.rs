@@ -21,6 +21,10 @@ fn integrity_retry_delay_secs(streak: u32) -> i64 {
     }
 }
 
+fn sha256_prefix(sha: &str) -> String {
+    sha.chars().take(16).collect()
+}
+
 impl RemoteManager {
 
     /// Pull/verify/ACK pipeline. Completely independent from local MP4 merging.
@@ -68,6 +72,8 @@ impl RemoteManager {
                 Ok(view) => {
                     let tid = attempt.task_id.clone();
                     let now = now_ts();
+                    let mut observed_acks: Vec<(String, String, u32, u32, u64)> = Vec::new();
+                    let mut stale_acked_pending: Vec<(String, String, u32, u32, u64)> = Vec::new();
                     self.mutate_session_dirty(session_id, |s| {
                         let Some(a) = s.attempts.iter_mut().find(|a| a.task_id == tid) else { return ((), false) };
                         let mut dirty = false;
@@ -122,6 +128,9 @@ impl RemoteManager {
                                 if let Some(entry) = s.segments.get_mut(&global) {
                                     if !entry.remote_acked {
                                         dirty = true;
+                                        // Newly observed ACK (e.g. after a crash before persisting it):
+                                        // record it once here; normal ACKs are logged where they happen.
+                                        observed_acks.push((task_id.clone(), host_id.clone(), seg.seq, global, seg.size_bytes));
                                     }
                                     entry.remote_acked = true;
                                     if entry.state == SegmentSyncState::Merged {
@@ -130,6 +139,7 @@ impl RemoteManager {
                                         // Self-heal state corrupted by older versions that
                                         // re-ingested merged/acked segments.
                                         remove_entry = true;
+                                        stale_acked_pending.push((task_id.clone(), host_id.clone(), seg.seq, global, seg.size_bytes));
                                     }
                                 }
                                 if remove_entry {
@@ -178,12 +188,23 @@ impl RemoteManager {
                         ((), dirty)
                     })
                     .await;
+                    for (task_id, host_id, agent_seq, global_seq, bytes) in observed_acks {
+                        self.append_controller_event(&task_id, "info", "remote_ack",
+                            &format!("分段 #{agent_seq} 远端删除已确认：Agent 任务视图显示已 ACK，源文件已释放"),
+                            Some(serde_json::json!({"host_id":host_id,"segment":agent_seq,"global_seq":global_seq,"bytes":bytes,"acked":true,"via":"task_poll"}))).await;
+                    }
+                    for (task_id, host_id, agent_seq, global_seq, bytes) in stale_acked_pending {
+                        self.append_controller_event(&task_id, "warn", "segment_missing",
+                            &format!("分段 #{agent_seq} 已被 Agent ACK 释放，本地没有待校验 TS；已清理过期待拉回条目并跳过"),
+                            Some(serde_json::json!({"host_id":host_id,"segment":agent_seq,"global_seq":global_seq,"bytes":bytes,"reason":"acked","via":"task_poll"}))).await;
+                    }
                     if view.stop_reason.as_deref() == Some("disk_low") {
                         self.update_runtime(&attempt.host_id, |rt| rt.disk_low_blocked = true).await;
                     }
                 }
                 Err(e) if e.code == "not_found" => {
                     let tid = attempt.task_id.clone();
+                    let mut newly_lost: Vec<(String, String, u32, u32, u64)> = Vec::new();
                     self.mutate_session(session_id, |s| {
                         // During creation ambiguity the original POST may still be in
                         // flight or may not have arrived yet. Never declare the task
@@ -199,16 +220,21 @@ impl RemoteManager {
                             }
                             return;
                         }
-                        let lost: Vec<(u32, String, bool)> = s
+                        let lost: Vec<(u32, String, bool, u32, u64, bool)> = s
                             .segments
                             .iter()
                             .filter(|(_, seg)| seg.task_id == tid && seg.state != SegmentSyncState::Verified)
-                            .map(|(seq, seg)| (*seq, seg.host_id.clone(), seg.state != SegmentSyncState::MergeFailed))
+                            .map(|(seq, seg)| (*seq, seg.host_id.clone(), seg.state != SegmentSyncState::MergeFailed, seg.agent_seq, seg.size_bytes, seg.state == SegmentSyncState::Pending))
                             .collect();
-                        for (seq, host_id, newly_missing) in &lost {
+                        for (seq, host_id, newly_missing, agent_seq, size_bytes, was_pending) in &lost {
                             s.mark_missing(*seq, &tid, host_id, "agent_task_lost");
                             if *newly_missing {
                                 s.stats.discarded_segments += 1;
+                                // Only truly unpulled Pending segments are missing content; a Merged
+                                // tombstone was already pulled+merged and is not reported as missing.
+                                if *was_pending {
+                                    newly_lost.push((tid.clone(), host_id.clone(), *agent_seq, *seq, *size_bytes));
+                                }
                             }
                         }
                         if let Some(a) = s.attempts.iter_mut().find(|a| a.task_id == tid) {
@@ -223,6 +249,11 @@ impl RemoteManager {
                         s.last_error = Some("Agent 任务记录丢失；缺失片段已标记，现有内容会继续合并".into());
                     })
                     .await;
+                    for (task_id, host_id, agent_seq, global_seq, bytes) in newly_lost {
+                        self.append_controller_event(&task_id, "warn", "segment_missing",
+                            &format!("分段 #{agent_seq} 未能拉回：Agent 已无此任务记录，已标记缺失并跳过，现有内容会继续合并"),
+                            Some(serde_json::json!({"host_id":host_id,"segment":agent_seq,"global_seq":global_seq,"bytes":bytes,"reason":"agent_task_lost"}))).await;
+                    }
                 }
                 Err(_) => {}
             }
@@ -266,10 +297,10 @@ impl RemoteManager {
         };
         for seg in unacked {
             if let Ok((client, _, _)) = self.client_for_host(&seg.host_id).await {
-                let acked = match client.ack_segment(&seg.task_id, seg.agent_seq).await {
-                    Ok(_) => true,
-                    Err(e) if e.status == Some(410) || e.code == "acked" => true,
-                    Err(_) => false,
+                let (acked, already_acked) = match client.ack_segment(&seg.task_id, seg.agent_seq).await {
+                    Ok(_) => (true, false),
+                    Err(e) if e.status == Some(410) || e.code == "acked" => (true, true),
+                    Err(_) => (false, false),
                 };
                 if acked {
                     let gs = seg.global_seq;
@@ -284,6 +315,13 @@ impl RemoteManager {
                         }
                     })
                     .await;
+                    let ack_message = if already_acked {
+                        format!("分段 #{} 远端删除已确认（Agent 返回 410/已 ACK，源文件已释放）", seg.agent_seq)
+                    } else {
+                        format!("分段 #{} 远端 ACK 重试成功，Agent 已删除源文件", seg.agent_seq)
+                    };
+                    self.append_controller_event(&seg.task_id, "info", "remote_ack", &ack_message,
+                        Some(serde_json::json!({"host_id":seg.host_id,"segment":seg.agent_seq,"global_seq":seg.global_seq,"bytes":seg.size_bytes,"acked":true,"already_acked":already_acked,"after_merge":seg.state == SegmentSyncState::Merged,"via":"ack_retry"}))).await;
                 }
             }
         }
@@ -300,16 +338,18 @@ impl RemoteManager {
         let new_len = tokio::fs::metadata(part).await.map(|m| m.len()).unwrap_or(0);
         let progressed = new_len > existing_len;
         let now = now_ts();
-        let mut diagnosed = None;
+        let mut diagnosed: Option<(u32, bool, u32, i64, bool)> = None;
         self.mutate_session(session_id, |s| {
             let Some(x) = s.segments.get_mut(&seg.global_seq) else { return };
             if x.state != SegmentSyncState::Pending {
                 return;
             }
+            let attempts = x.attempts;
             if progressed {
                 x.no_progress_failures = 0;
                 x.next_retry_at = Some(now + 3);
                 x.last_error = Some(format!("传输中断但已续传到 {new_len}/{} 字节：{error}", x.size_bytes));
+                diagnosed = Some((0, false, attempts, 3, true));
                 return;
             }
             x.no_progress_failures = x.no_progress_failures.saturating_add(1);
@@ -318,22 +358,31 @@ impl RemoteManager {
                 let reason = format!("transfer_failed: {error}");
                 s.mark_missing(seg.global_seq, &seg.task_id, &seg.host_id, &reason);
                 s.stats.discarded_segments = s.stats.discarded_segments.saturating_add(1);
-                diagnosed = Some((streak, true));
+                diagnosed = Some((streak, true, attempts, 0, false));
             } else {
-                x.next_retry_at = Some(now + transient_retry_delay_secs(streak));
+                let retry_after_sec = transient_retry_delay_secs(streak);
+                x.next_retry_at = Some(now + retry_after_sec);
                 x.last_error = Some(format!("下载连续无进展 {streak} 次：{error}"));
-                diagnosed = Some((streak, false));
+                diagnosed = Some((streak, false, attempts, retry_after_sec, false));
             }
         }).await;
-        if let Some((streak, skipped)) = diagnosed {
+        if let Some((streak, skipped, attempts, retry_after_sec, progressed_retry)) = diagnosed {
             if skipped {
                 self.store.append_event(&format!(
                     "SEGMENT_QUARANTINED session={session_id} seq={} task={} reason=transfer_failed_no_progress failures={streak}",
                     seg.global_seq, seg.task_id
                 ));
                 tracing::warn!(session_id, seq = seg.global_seq, task_id = %seg.task_id, streak, "分段连续无进展达到上限，标记缺失并继续后续分段");
+                self.register_quarantine(session_id, seg.global_seq, "transfer_failed", error, None).await;
                 return Ok(());
             }
+            let retry_message = if progressed_retry {
+                format!("分段 #{} 拉回中断但已续传到 {new_len}/{} 字节（第 {attempts} 次尝试），{retry_after_sec} 秒后自动重试：{error}", seg.agent_seq, seg.size_bytes)
+            } else {
+                format!("分段 #{} 拉回失败（第 {attempts} 次尝试，连续 {streak} 次无进展），{retry_after_sec} 秒后自动重试：{error}", seg.agent_seq)
+            };
+            self.append_controller_event(&seg.task_id, "warn", "pull_retry", &retry_message,
+                Some(serde_json::json!({"host_id":seg.host_id,"segment":seg.agent_seq,"global_seq":seg.global_seq,"bytes":seg.size_bytes,"received_bytes":new_len,"attempt":attempts,"reason":"download","progressed":progressed_retry,"no_progress_failures":streak,"retry_after_sec":retry_after_sec}))).await;
         }
         Err(if progressed { format!("传输中断（已续传）：{error}") } else { error.to_string() })
     }
@@ -374,23 +423,55 @@ impl RemoteManager {
                 seg.global_seq, seg.task_id
             ));
             tracing::warn!(session_id, seq = seg.global_seq, task_id = %seg.task_id, failures, error = %error, "分段完整性校验连续失败，已隔离并允许后续分段继续");
+            self.register_quarantine(session_id, seg.global_seq, "integrity_failed", error, Some(bad_path)).await;
             return Ok(());
         }
         let _ = tokio::fs::remove_file(part).await;
-        self.mutate_session(session_id, |s| {
+        let retry_after_sec = integrity_retry_delay_secs(failures);
+        let retry_info: Option<(u32, u32)> = self.mutate_session(session_id, |s| {
             if let Some(x) = s.segments.get_mut(&seg.global_seq) {
                 x.integrity_failures = failures;
                 // Force a clean download rather than appending to bytes already
                 // proven inconsistent with the Agent metadata.
                 x.no_progress_failures = 0;
-                x.next_retry_at = Some(now + integrity_retry_delay_secs(failures));
+                x.next_retry_at = Some(now + retry_after_sec);
                 x.last_error = Some(format!("完整性校验失败（第 {failures}/{MAX_INTEGRITY_FAILURES} 次）：{error}"));
+                return Some((x.attempts, x.integrity_failures));
             }
-        }).await;
+            None
+        }).await.flatten();
+        if let Some((attempts, failures_now)) = retry_info {
+            self.append_controller_event(&seg.task_id, "warn", "pull_retry",
+                &format!("分段 #{} 下载完成但完整性校验失败（第 {failures_now}/{MAX_INTEGRITY_FAILURES} 次，第 {attempts} 次尝试），{retry_after_sec} 秒后重新下载：{error}", seg.agent_seq),
+                Some(serde_json::json!({"host_id":seg.host_id,"segment":seg.agent_seq,"global_seq":seg.global_seq,"bytes":seg.size_bytes,"attempt":attempts,"reason":"integrity","integrity_failures":failures_now,"retry_after_sec":retry_after_sec}))).await;
+        }
         Err(error.to_string())
     }
 
+    /// Record the outcome of the ACK that follows local verification. A failed ACK is
+    /// logged once here (the background retry loop does not repeat it); a successful
+    /// background retry logs its own `remote_ack` in `process_pull_session_inner`.
+    async fn record_pull_ack_outcome(&self, seg: &RemoteSegmentState, ack_ok: bool, already_acked: bool, ack_error: Option<&str>, was_acked: bool, elapsed_ms: u64) {
+        let sha_prefix = sha256_prefix(&seg.sha256);
+        if ack_ok {
+            if was_acked { return; }
+            let message = if already_acked {
+                format!("分段 #{} 已拉回并校验通过；远端删除已确认（Agent 返回 410/已 ACK，源文件无需再次删除）", seg.agent_seq)
+            } else {
+                format!("分段 #{} 已拉回并校验通过；远端 ACK 成功，Agent 已删除源文件", seg.agent_seq)
+            };
+            self.append_controller_event(&seg.task_id, "info", "remote_ack", &message,
+                Some(serde_json::json!({"host_id":seg.host_id,"segment":seg.agent_seq,"global_seq":seg.global_seq,"bytes":seg.size_bytes,"sha256_prefix":sha_prefix,"acked":true,"already_acked":already_acked,"via":"ack_api","elapsed_ms":elapsed_ms}))).await;
+        } else {
+            let error = ack_error.unwrap_or("未知错误");
+            let message = format!("分段 #{} 已拉回并校验通过，但通知 Agent 删除源文件（ACK）失败：{error}；后台会继续重试，不会阻塞后续合并", seg.agent_seq);
+            self.append_controller_event(&seg.task_id, "warn", "ack_failed", &message,
+                Some(serde_json::json!({"host_id":seg.host_id,"segment":seg.agent_seq,"global_seq":seg.global_seq,"bytes":seg.size_bytes,"sha256_prefix":sha_prefix,"duration_sec":seg.duration_sec,"acked":false,"retry_in_background":true}))).await;
+        }
+    }
+
     pub(crate) async fn pull_segment(&self, state: &Arc<AppState>, session_id: &str, seg: &RemoteSegmentState) -> Result<(), String> {
+        let op_started = Instant::now();
         let Some(sess) = self.session_by_id(session_id).await else { return Err("会话不存在".into()) };
         let staging = PathBuf::from(&sess.staging_dir);
         let part = staging.join("segments").join(format!("seg_{:06}.part", seg.global_seq));
@@ -400,14 +481,23 @@ impl RemoteManager {
             Ok((client, _, _)) => client,
             Err(e) => {
                 let len = tokio::fs::metadata(&part).await.map(|m| m.len()).unwrap_or(0);
-                self.mutate_session(session_id, |s| {
+                let retry = self.mutate_session(session_id, |s| {
                     if let Some(x) = s.segments.get_mut(&seg.global_seq) {
                         x.attempts = x.attempts.saturating_add(1);
                         x.next_retry_at = Some(now + 5);
-                        x.last_error = Some(format!("等待远程隧道恢复：{e}"));
+                        let message = format!("等待远程隧道恢复：{e}");
+                        let changed = x.last_error.as_deref() != Some(message.as_str());
+                        x.last_error = Some(message.clone());
+                        return Some((x.attempts, changed, message));
                     }
-                }).await;
+                    None
+                }).await.flatten();
                 let _ = len;
+                if let Some((attempts, true, message)) = retry {
+                    self.append_controller_event(&seg.task_id, "warn", "pull_retry",
+                        &format!("分段 #{} 拉回暂时无法连接远程主机（第 {attempts} 次尝试），5 秒后自动重试：{message}", seg.agent_seq),
+                        Some(serde_json::json!({"host_id":seg.host_id,"segment":seg.agent_seq,"global_seq":seg.global_seq,"attempt":attempts,"reason":"tunnel","retry_after_sec":5}))).await;
+                }
                 return Err(e);
             }
         };
@@ -426,18 +516,20 @@ impl RemoteManager {
             .await
             .is_ok()
         {
-            let ack_ok = match client.ack_segment(&seg.task_id, seg.agent_seq).await {
-                Ok(_) => true,
-                Err(e) if e.status == Some(410) || e.code == "acked" => true,
-                Err(_) => false,
+            let (ack_ok, ack_already, ack_err) = match client.ack_segment(&seg.task_id, seg.agent_seq).await {
+                Ok(_) => (true, false, None),
+                Err(e) if e.status == Some(410) || e.code == "acked" => (true, true, None),
+                Err(e) => (false, false, Some(e.to_string())),
             };
-            self.mutate_session(session_id, |s| {
+            let (promoted, was_acked) = self.mutate_session(session_id, |s| {
                 let mut promoted = false;
+                let mut was_acked = false;
                 if let Some(x) = s.segments.get_mut(&seg.global_seq) {
                     if x.state == SegmentSyncState::Pending
                         && x.task_id == seg.task_id
                         && x.agent_seq == seg.agent_seq
                     {
+                        was_acked = x.remote_acked;
                         x.state = SegmentSyncState::Verified;
                         x.local_path = Some(ts_path.display().to_string());
                         x.downloaded_at = Some(now);
@@ -451,9 +543,23 @@ impl RemoteManager {
                         promoted = true;
                     }
                 }
-                promoted
+                (promoted, was_acked)
             })
-            .await;
+            .await
+            .unwrap_or((false, false));
+            if promoted {
+                let sha_prefix = sha256_prefix(&seg.sha256);
+                let elapsed_ms = op_started.elapsed().as_millis() as u64;
+                let ack_text = if ack_ok {
+                    if ack_already { "远端此前已 ACK/删除（410）" } else { "远端 ACK 成功" }
+                } else {
+                    "远端 ACK 失败，后台将重试"
+                };
+                self.append_controller_event(&seg.task_id, "info", "pull_verified",
+                    &format!("分段 #{} 已存在本地已校验 TS，校验通过并恢复为已校验状态：{} 字节，SHA-256 {}…，时长 {:.2} 秒，{}；耗时 {} ms", seg.agent_seq, seg.size_bytes, sha_prefix, seg.duration_sec, ack_text, elapsed_ms),
+                    Some(serde_json::json!({"host_id":seg.host_id,"segment":seg.agent_seq,"global_seq":seg.global_seq,"bytes":seg.size_bytes,"sha256_prefix":sha_prefix,"duration_sec":seg.duration_sec,"acked":ack_ok,"source":"existing_ts","elapsed_ms":elapsed_ms}))).await;
+                self.record_pull_ack_outcome(seg, ack_ok, ack_already, ack_err.as_deref(), was_acked, elapsed_ms).await;
+            }
             self.session_notify.notify_waiters();
             return Ok(());
         }
@@ -499,7 +605,7 @@ impl RemoteManager {
                 Err(e) if e.code == "auto_expired" || e.code == "user_destroyed" => {
                     let _ = tokio::fs::remove_file(&part).await;
                     let reason = e.code.clone();
-                    self.mutate_session(session_id, |s| {
+                    let marked_missing = self.mutate_session(session_id, |s| {
                         let still_pending = s
                             .segments
                             .get(&seg.global_seq)
@@ -514,36 +620,51 @@ impl RemoteManager {
                         } else {
                             "存在用户主动销毁的片段，已标记缺失并继续合并现有内容".into()
                         });
+                        still_pending
                     })
-                    .await;
+                    .await
+                    .unwrap_or(false);
                     self.append_local_audit(serde_json::json!({
                         "event": reason, "actor": if reason == "auto_expired" { "agent" } else { "user" },
                         "timestamp": now_ts(), "host_id": seg.host_id, "task_id": seg.task_id,
                         "session_id": session_id, "global_seq": seg.global_seq,
                         "segments": 1, "bytes": seg.size_bytes,
                     }));
+                    if marked_missing {
+                        let label = if reason == "auto_expired" { "已自动过期清理" } else { "已被用户销毁" };
+                        self.append_controller_event(&seg.task_id, "warn", "segment_missing",
+                            &format!("分段 #{} 无法拉回：远端源文件{label}（{reason}），已标记缺失并跳过，现有内容会继续合并", seg.agent_seq),
+                            Some(serde_json::json!({"host_id":seg.host_id,"segment":seg.agent_seq,"global_seq":seg.global_seq,"bytes":seg.size_bytes,"reason":reason}))).await;
+                    }
                     return Ok(());
                 }
                 Err(e) if e.status == Some(410) || e.code == "acked" => {
                     // Agent already ACKed/deleted this segment. The local TS path was checked
                     // above; if it is absent, this Pending entry is a stale resurrection from an
                     // older version. Drop it instead of retrying forever.
-                    self.mutate_session(session_id, |s| {
-                        if s.segments
+                    let removed = self.mutate_session(session_id, |s| {
+                        let stale = s.segments
                             .get(&seg.global_seq)
                             .map(|x| x.state == SegmentSyncState::Pending)
-                            .unwrap_or(false)
-                        {
+                            .unwrap_or(false);
+                        if stale {
                             s.segments.remove(&seg.global_seq);
                         }
+                        stale
                     })
-                    .await;
+                    .await
+                    .unwrap_or(false);
                     tracing::warn!(
                         session_id,
                         global_seq = seg.global_seq,
                         task_id = %seg.task_id,
                         "下载返回 410/acked，清理已被远端删除的过期待拉回条目"
                     );
+                    if removed {
+                        self.append_controller_event(&seg.task_id, "warn", "segment_missing",
+                            &format!("分段 #{} 无法拉回：远端已 ACK/删除（410/acked），本地没有已校验 TS，清理过期待拉回条目并跳过", seg.agent_seq),
+                            Some(serde_json::json!({"host_id":seg.host_id,"segment":seg.agent_seq,"global_seq":seg.global_seq,"bytes":seg.size_bytes,"reason":"acked"}))).await;
+                    }
                     return Ok(());
                 }
                 Err(e) => {
@@ -573,19 +694,21 @@ impl RemoteManager {
             .map_err(|e| format!("保存已校验 TS 失败：{e}"))?;
         // 410/acked means an earlier ACK already deleted the remote copy (e.g. response lost),
         // so the desired deletion state is satisfied and idempotently counts as success.
-        let ack_ok = match client.ack_segment(&seg.task_id, seg.agent_seq).await {
-            Ok(_) => true,
-            Err(e) if e.status == Some(410) || e.code == "acked" => true,
-            Err(_) => false,
+        let (ack_ok, ack_already, ack_err) = match client.ack_segment(&seg.task_id, seg.agent_seq).await {
+            Ok(_) => (true, false, None),
+            Err(e) if e.status == Some(410) || e.code == "acked" => (true, true, None),
+            Err(e) => (false, false, Some(e.to_string())),
         };
-        let promoted = self
+        let (promoted, was_acked) = self
             .mutate_session(session_id, |s| {
                 let mut promoted = false;
+                let mut was_acked = false;
                 if let Some(x) = s.segments.get_mut(&seg.global_seq) {
                     if x.state == SegmentSyncState::Pending
                         && x.task_id == seg.task_id
                         && x.agent_seq == seg.agent_seq
                     {
+                        was_acked = x.remote_acked;
                         x.state = SegmentSyncState::Verified;
                         x.local_path = Some(ts_path.display().to_string());
                         x.downloaded_at = Some(now);
@@ -599,10 +722,10 @@ impl RemoteManager {
                         promoted = true;
                     }
                 }
-                promoted
+                (promoted, was_acked)
             })
             .await
-            .unwrap_or(false);
+            .unwrap_or((false, false));
         if !promoted {
             let current_state = self
                 .session_by_id(session_id)
@@ -611,6 +734,24 @@ impl RemoteManager {
             if current_state != Some(SegmentSyncState::Verified) {
                 let _ = tokio::fs::remove_file(&ts_path).await;
             }
+        }
+        if promoted {
+            let sha_prefix = sha256_prefix(&seg.sha256);
+            let elapsed_ms = op_started.elapsed().as_millis() as u64;
+            let ack_text = if ack_ok {
+                if ack_already { "远端此前已 ACK/删除（410）" } else { "远端 ACK 成功" }
+            } else {
+                "远端 ACK 失败，后台将重试"
+            };
+            let source = if verified { "existing_part" } else { "downloaded" };
+            let message = if verified {
+                format!("分段 #{} 复用上次已完整下载并通过校验的本地 part：{} 字节，SHA-256 {}…，时长 {:.2} 秒，{}；耗时 {} ms", seg.agent_seq, seg.size_bytes, sha_prefix, seg.duration_sec, ack_text, elapsed_ms)
+            } else {
+                format!("分段 #{} 已拉回并通过校验：{} 字节，SHA-256 {}…，时长 {:.2} 秒，{}；耗时 {} ms", seg.agent_seq, seg.size_bytes, sha_prefix, seg.duration_sec, ack_text, elapsed_ms)
+            };
+            self.append_controller_event(&seg.task_id, "info", "pull_verified", &message,
+                Some(serde_json::json!({"host_id":seg.host_id,"segment":seg.agent_seq,"global_seq":seg.global_seq,"bytes":seg.size_bytes,"sha256_prefix":sha_prefix,"duration_sec":seg.duration_sec,"acked":ack_ok,"source":source,"elapsed_ms":elapsed_ms}))).await;
+            self.record_pull_ack_outcome(seg, ack_ok, ack_already, ack_err.as_deref(), was_acked, elapsed_ms).await;
         }
         self.session_notify.notify_waiters();
         Ok(())

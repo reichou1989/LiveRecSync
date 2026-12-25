@@ -5,6 +5,8 @@ import { createLogPage } from "./logs.js";
 import { createRemoteHostsView } from "./remote_hosts_view.js";
 import { createRoomsUi } from "./rooms.js";
 import { createRecordingsUi } from "./recordings.js";
+import { createSelfCheckUi } from "./self_check.js";
+import { createNotificationsUi } from "./notifications.js";
 
 const $ = (sel, root) => (root || document).querySelector(sel);
 const $$ = (sel, root) => Array.from((root || document).querySelectorAll(sel));
@@ -135,19 +137,19 @@ const VALUE_META = {
       { value: "daily", label: "按日期" },
       { value: "both", label: "按大小和日期" },
     ],
-    help: "按文件大小达到上限时轮转，或每天轮转；同时启用时任一条件满足即轮转。旧日志会按保留份额保留。",
+    help: "按文件大小：写满上限即切新文件，不按天数删除；按日期：本地自然日变化时切新文件，按保留天数清理过期归档（归档槽位仍沿用内部保留值）；按大小和日期：任一满足即轮转，并同时受槽位与天数约束。",
   },
   log_max_bytes_mb: {
-    label: "单个日志大小上限（MB）", code: "日志与诊断 / log_max_bytes_mb", type: "int", min: 1, max: 1024, step: "1",
-    help: "单个日志文件达到该大小时切分，默认 5 MB。",
+    label: "单个日志大小上限（MiB）", code: "日志与诊断 / log_max_bytes_mb", type: "int", min: 1, max: 1024, step: "1",
+    help: "每个日志文件达到该大小时切出新文件（按 1024×1024 字节计，MiB）。仅在“按文件大小”或“按大小和日期”模式下生效，默认 5 MiB。",
   },
   log_max_days: {
     label: "日志保留天数", code: "日志与诊断 / log_max_days", type: "int", min: 1, max: 365, step: "1",
-    help: "超过该天数的历史轮转日志会被清理，默认 7 天。",
+    help: "按日期模式下用于每天轮转并删除超过天数的旧归档；按大小和日期模式下用于跨日轮转并删除过期归档；按文件大小模式不显示也不使用本项。默认 7 天。",
   },
   log_keep_files: {
     label: "保留历史文件数", code: "日志与诊断 / log_keep_files", type: "int", min: 1, max: 20, step: "1",
-    help: "每个日志文件最多保留的历史轮转副本数，默认 3 份。",
+    help: "含正在写入的文件：每个日志固定保留的槽位总数，达到数量上限后最旧的归档被覆盖删除。例如填 3 表示最多保留正在写 1 份 + 历史归档 2 份，默认 3 份；按日期模式仍沿用内部槽位上限。",
   },
   segment_minutes: {
     label: "分段时长（分钟）", code: "录制与存储 / segment_minutes", type: "int", min: 0, max: 1440, step: "1",
@@ -328,7 +330,7 @@ const state = {
   stateRevision: 0,
   remoteRevision: 0,
   loading: { health: false, rooms: false, remote: false, logs: false },
-  refreshPending: { health: false, remote: false, logs: false },
+  refreshPending: { health: false, remote: false, remoteForce: false, logs: false },
   remotePending: false,
   logLastError: "",
   rooms: [],
@@ -357,6 +359,11 @@ const state = {
   storage: null,
   storageError: "",
   storageBusy: false,
+  onboarding: null,
+  onboardingBusy: false,
+  onboardingDirBusy: false,
+  onboardingError: "",
+  onboardingNotice: "",
   proxyTestBusy: false,
   proxyTestResult: null,
   proxyTestError: "",
@@ -422,13 +429,21 @@ function setHtml(el, html) {
   return true;
 }
 
-function toast(msg, isErr) {
+let notificationsUi = null;
+
+function toast(msg, isErr, lowOpts) {
+  const text = String(msg == null ? "" : msg);
+  if (notificationsUi) {
+    if (isErr) notificationsUi.showActionError(text);
+    else notificationsUi.pushLow(Object.assign({ title: "操作完成", source: "直播录传" }, lowOpts && typeof lowOpts === "object" ? lowOpts : {}, { message: text }));
+    return;
+  }
   const wrap = $("#toasts");
   if (!wrap) return;
   while (wrap.children.length >= 5) wrap.removeChild(wrap.firstChild);
   const el = document.createElement("div");
   el.className = "toast" + (isErr ? " err" : "");
-  el.textContent = String(msg == null ? "" : msg);
+  el.textContent = text;
   wrap.appendChild(el);
   setTimeout(() => { if (el.parentNode) el.parentNode.removeChild(el); }, isErr ? 6000 : 3000);
 }
@@ -634,8 +649,6 @@ function syncSticky() {
   const root = document.documentElement;
   const tb = $(".topbar");
   if (tb && tb.offsetHeight) root.style.setProperty("--topbar-h", tb.offsetHeight + "px");
-  const bar = $(".settings-bar");
-  if (bar && bar.offsetHeight) root.style.setProperty("--settings-bar-h", bar.offsetHeight + "px");
 }
 
 function discardSettingsDraft() {
@@ -663,7 +676,9 @@ function switchView(name, opts) {
     if (!confirm("设置尚未保存，离开后已填写的内容将丢失。确定离开吗？")) return false;
     discardSettingsDraft();
   }
+  if (state.view === "logs" && name !== "logs") logPage.onLeaveLogs();
   if (name !== "files") closePlayer();
+  if (name !== "rooms") closeAddRoomModal();
   state.view = name;
   $$(".tab").forEach(b => b.classList.toggle("active", b.dataset.view === name));
   $$(".view").forEach(v => v.classList.toggle("active", v.id === "view-" + name));
@@ -697,6 +712,7 @@ function enterView(name) {
     state.logPanes.forEach(p => { p.stick = true; });
     state.logStick = true;
     updateLogAutoHint();
+    logPage.onEnterLogs();
     loadLogs({ toastError: false });
     if (!state.rooms.length) loadRooms().then(() => { syncLogSelect(); }).catch(() => {});
   }
@@ -743,8 +759,7 @@ function pollTick() {
 }
 
 function logTick() {
-  if (document.hidden || state.view !== "logs") return;
-  loadLogs({ toastError: false });
+  logPage.tick();
 }
 
 /* ------------------------------ 概览：告警 / 健康状态 ------------------------------ */
@@ -1259,7 +1274,7 @@ async function deleteRecording(rec) {
     const parts = [];
     if (r && r.freed_bytes != null) parts.push("释放 " + fmtSize(r.freed_bytes));
     if (r && r.removed_files != null) parts.push("删除 " + r.removed_files + " 个文件");
-    toast("录像已删除" + (parts.length ? "（" + parts.join("，") + "）" : ""));
+    toast("录像「" + name + "」已删除" + (parts.length ? "（" + parts.join("，") + "）" : ""), false, { title: "录像已删除", source: "录像库", key: "recording-delete:" + id });
     try { await loadHealth(); } catch (e) { toast("录像已删除，但刷新列表失败：" + e.message, true); }
   } catch (e) {
     toast(e.message, true);
@@ -1305,7 +1320,7 @@ async function deleteHistoryGroup(group) {
     if (freed > 0) parts.push("释放 " + fmtSize(freed));
     if (removedFiles > 0) parts.push("删除 " + removedFiles + " 个文件");
     if (failed > 0) toast("部分删除失败（" + failed + " 条）：" + lastErr, true);
-    else toast("历史记录已删除" + (parts.length ? "（" + parts.join("，") + "）" : ""));
+    else toast("历史记录「" + name + "」已删除" + (parts.length ? "（" + parts.join("，") + "）" : ""), false, { title: "历史记录已删除", source: "录像库", key: "history-delete:" + repId });
     try { await loadHealth(); } catch (e) { toast("已删除，但刷新列表失败：" + e.message, true); }
   } finally {
     state.recBusy.delete(repId);
@@ -1412,7 +1427,7 @@ async function roomAction(room, act) {
   renderRooms(true);
   try {
     const r = await api("POST", "api/rooms/" + encodeURIComponent(id) + "/action", { action: action });
-    toast((r && r.message) ? String(r.message) : "已请求立即检测");
+    toast((r && r.message) ? String(r.message) : "已请求立即检测直播间「" + roomName(room) + "」", false, { title: "已请求立即检测", source: "直播间", key: "room-check:" + id });
   } catch (e) {
     toast(e.message, true);
   } finally {
@@ -1433,7 +1448,7 @@ async function deleteRoom(room) {
   renderRooms(true);
   try {
     await api("DELETE", "api/rooms/" + encodeURIComponent(id));
-    toast("已删除直播间");
+    toast("已删除直播间「" + name + "」", false, { title: "直播间已删除", source: "直播间", key: "room-delete:" + id });
   } catch (e) {
     toast(e.message, true);
   } finally {
@@ -1456,7 +1471,7 @@ async function changeRoomQuality(select, room) {
   try {
     const r = await api("PUT", "api/rooms/" + encodeURIComponent(id), { quality: next });
     if (r && r.room) mergeRoom(r.room);
-    toast("画质已更新为「" + qualityLabel(next) + "」");
+    toast("直播间「" + roomName(room) + "」画质已更新为「" + qualityLabel(next) + "」", false, { title: "直播间画质已更新", source: "直播间", key: "room-quality:" + id, kind: "rooms.updated" });
   } catch (e) {
     room.quality = prev;
     toast(e.message, true);
@@ -1483,7 +1498,10 @@ async function changeRoomEnabled(input, room) {
   try {
     const r = await api("PUT", "api/rooms/" + encodeURIComponent(id), { enabled: desired });
     if (r && r.room) mergeRoom(r.room);
-    toast(desired ? "已启用自动检测与录制" : "已关闭启用：正在停止录制，并停止后续检测与录制");
+    toast(desired
+      ? "直播间「" + roomName(room) + "」已启用自动检测与录制"
+      : "直播间「" + roomName(room) + "」已暂停：正在停止当前录制，并停止后续检测与录制", false,
+      { title: desired ? "直播间已启用" : "直播间已暂停", source: "直播间", key: "room-enabled:" + id, kind: "rooms.updated" });
   } catch (e) {
     room.enabled = prev;
     toast(e.message, true);
@@ -1494,7 +1512,17 @@ async function changeRoomEnabled(input, room) {
 }
 
 function parseRoomUrls(raw) {
-  return String(raw == null ? "" : raw).split(/[\s,，;；]+/).map(s => s.trim()).filter(Boolean);
+  const text = String(raw == null ? "" : raw).trim();
+  if (!text) return [];
+  // 手机分享通常附带“7@9.com :0pm”等口令：只提取真正的 http(s) 链接，忽略其余文字。
+  // 不联网访问短链；把提取出的链接原样交给后端做平台识别/规范化或给出明确提示。
+  const matches = text.match(/https?:\/\/[^\s<>"'`\u0080-\uFFFF]+/g) || [];
+  if (matches.length) {
+    const urls = matches.map(s => s.replace(/[.,;:!?\]\)}]+$/g, "")).filter(Boolean);
+    return Array.from(new Set(urls));
+  }
+  // 兼容原有不带 scheme 的地址与 B站纯数字房间号输入。
+  return text.split(/[\s,，;；]+/).map(s => s.trim()).filter(Boolean);
 }
 
 function showAddResult(added, errors, summary) {
@@ -1503,8 +1531,8 @@ function showAddResult(added, errors, summary) {
   added = Array.isArray(added) ? added : [];
   errors = Array.isArray(errors) ? errors : [];
   let html = "";
-  if (added.length || errors.length) {
-    const hasErr = errors.length > 0;
+  if (added.length || errors.length || summary) {
+    const hasErr = errors.length > 0 || (!added.length && !!summary);
     const cls = hasErr ? (added.length ? "warn" : "bad") : "ok";
     let body = "";
     if (summary) {
@@ -1538,12 +1566,13 @@ async function addRooms() {
   const ta = $("#newUrl"), aliasInput = $("#newAlias"), qSel = $("#newQuality"), modeSel = $("#newRecordMode");
   const urls = parseRoomUrls(ta ? ta.value : "");
   if (!urls.length) {
-    toast("请先输入一条直播间地址", true);
+    // 添加直播间只使用弹窗内结果区，不再额外弹右上角全局通知，避免同一错误显示两遍。
+    showAddResult([], [], "请先输入一条直播间地址");
     if (ta) { try { ta.focus(); } catch (e) {} }
     return;
   }
   if (urls.length > 1) {
-    toast("一次只能添加一条直播间地址，请删掉多余地址后再添加", true);
+    showAddResult([], [], "一次只能添加一个直播间链接，请只保留一条链接或分享文字");
     if (ta) { try { ta.focus(); } catch (e) {} }
     return;
   }
@@ -1560,8 +1589,6 @@ async function addRooms() {
     const added = Array.isArray(r.added) ? r.added : [];
     const errors = Array.isArray(r.errors) ? r.errors : [];
     showAddResult(added, errors);
-    if (added.length) toast("已添加直播间" + (alias ? "，备注名已生效" : ""));
-    if (errors.length) toast("地址添加失败，请查看添加结果", true);
     if (Array.isArray(r.rooms)) {
       state.rooms = r.rooms;
       state.roomsLoaded = true;
@@ -1580,12 +1607,38 @@ async function addRooms() {
   } catch (e) {
     const errors = (e && e.data && Array.isArray(e.data.errors)) ? e.data.errors : [];
     const msg = (e && e.message) ? e.message : "添加失败";
-    showAddResult([], errors.length ? errors : [{ url: "", error: msg }], errors.length ? msg : "");
-    toast(msg, true);
+    // 有逐地址错误时直接展示明细；摘要与明细相同时不再重复写一遍。
+    if (errors.length) showAddResult([], errors);
+    else showAddResult([], [], msg);
     if (ta && errors.length) { const left = failUrls(errors); if (left) ta.value = left; }
   } finally {
     state.adding = false;
     if (btn && btn.isConnected) { btn.disabled = false; btn.textContent = "添加"; }
+  }
+}
+
+/* 添加直播间弹窗：与筛选、卡片同屏的右侧入口打开；不改变原有添加接口与表单字段。 */
+function openAddRoomModal(opts) {
+  const modal = $("#addRoomModal");
+  if (!modal) return;
+  state.addRoomLastFocus = document.activeElement;
+  showAddResult([], []);
+  modal.hidden = false;
+  document.body.classList.add("modal-open");
+  const ta = $("#newUrl");
+  if (ta && !(opts && opts.fromTour)) setTimeout(() => { try { ta.focus(); } catch (e) {} }, 30);
+}
+
+function closeAddRoomModal() {
+  const modal = $("#addRoomModal");
+  if (!modal || modal.hidden) return;
+  modal.hidden = true;
+  const player = $("#playerModal");
+  if (!player || player.hidden) document.body.classList.remove("modal-open");
+  const last = state.addRoomLastFocus;
+  state.addRoomLastFocus = null;
+  if (last && typeof last.focus === "function" && document.contains(last)) {
+    try { last.focus(); } catch (e) {}
   }
 }
 
@@ -1663,6 +1716,477 @@ function renderValueRow(key, values) {
     '<div class="label"><div class="name">' + esc(meta.label) + '</div><div class="code">' + esc(meta.code) + "</div></div>" +
     '<div class="control">' + control + '<div class="help">' + esc(meta.help) + "</div></div>" +
   "</div>";
+}
+
+/* App 本机日志设置：全宽总览 + 全局轮转策略卡 + 各日志类型占用/清理/保存卡。
+ * 只改变渲染外壳；字段仍通过 data-value 写入原 log_* 设置项，由右上角「保存修改」统一提交。 */
+const APP_LOG_GROUP_META = {
+  app: { glyph: "应", tone: "info", label: "应用运行日志", desc: "App 主进程、录制引擎与调度运行日志" },
+  rooms: { glyph: "播", tone: "info", label: "直播间业务日志", desc: "直播间业务操作、状态变化与录制关联日志" },
+  translation: { glyph: "译", tone: "info", label: "标题翻译日志", desc: "直播间标题翻译请求、兼容性与重试日志" },
+  remote: { glyph: "远", tone: "diag", label: "远程调度与组件更新日志", desc: "远程主机调度、组件更新与拉回处理日志" },
+  tunnel: { glyph: "隧", tone: "diag", label: "本机远程隧道日志", desc: "本机 Hysteria 远程隧道运行日志" },
+  audit: { glyph: "审", tone: "audit", label: "远程操作审计", desc: "远程操作审计记录；清理不可恢复，并会追加一条手动清理审计记录" },
+  launcher: { glyph: "启", tone: "info", label: "启动器日志", desc: "App 启动器与守护进程日志" },
+  other: { glyph: "他", tone: "info", label: "其他日志", desc: "其他本机 .log / .jsonl 日志文件" },
+};
+
+let appLogStatsCache = null;
+let appLogStatsError = "";
+let appLogStatsSeq = 0;
+
+function appLogGroupLabel(group) {
+  if (group === "all") return "全部本机日志";
+  const meta = APP_LOG_GROUP_META[group];
+  if (meta && meta.label) return meta.label;
+  const groups = (appLogStatsCache && Array.isArray(appLogStatsCache.groups)) ? appLogStatsCache.groups : [];
+  const g = groups.find(x => x && x.id === group);
+  return (g && g.label) ? String(g.label) : "该类型本机日志";
+}
+
+/* 单字段：保留 VALUE_META 的范围/步进/选项；数字输入框的值仍是原始数值，单位后缀只做展示。 */
+function appLogFieldHtml(key, values) {
+  const meta = VALUE_META[key] || {};
+  const val = values[key];
+  if (key === "log_rotation") {
+    const shown = String(val == null ? "size" : val);
+    const options = Array.isArray(meta.options) ? meta.options : [];
+    return '<div class="app-log-field app-log-field-select" data-log-field="log_rotation">' +
+      '<div class="app-log-field-label"><label for="appLogRotation">' + esc(meta.label || "日志轮转方式") + '</label>' +
+      '<small>决定何时切出新文件以及哪些约束生效；切换后下方只显示当前模式实际使用的字段，规则预览实时更新。</small></div>' +
+      '<div class="app-log-field-control"><select id="appLogRotation" data-value="log_rotation" aria-label="' + esc(meta.label || "日志轮转方式") + '">' +
+        options.map(o => '<option value="' + esc(o.value) + '"' + (o.value === shown ? " selected" : "") + ">" + esc(o.label) + "</option>").join("") +
+      "</select></div></div>";
+  }
+  let num = "";
+  if (val !== null && val !== undefined && val !== "" && isFinite(Number(val))) num = String(val);
+  const unit = key === "log_max_bytes_mb" ? "MiB" : key === "log_max_days" ? "天" : "个";
+  const modeAttr = key === "log_max_days" ? "daily both" : "size both";
+  let label = meta.label || key;
+  let hint = meta.help || "";
+  if (key === "log_max_bytes_mb") {
+    label = "单个日志大小上限";
+    hint = "单个文件写满后切出新文件；仅在按文件大小或按大小和日期模式下生效，按日期模式不使用大小上限。";
+  } else if (key === "log_max_days") {
+    label = "日志保留天数";
+    hint = "本地自然日变化后切新文件，并删除超过该天数的旧归档；按文件大小模式不使用保留天数。";
+  } else if (key === "log_keep_files") {
+    label = "保留历史文件数";
+    hint = "含正在写入的文件：例如填 3 表示当前正在写 1 份 + 历史归档 2 份；达到槽位上限后最旧的归档会被覆盖删除。";
+  }
+  const inputId = "appLogInput_" + key;
+  return '<div class="app-log-field" data-log-field="' + esc(key) + '" data-log-mode="' + modeAttr + '">' +
+    '<div class="app-log-field-label"><label for="' + esc(inputId) + '">' + esc(label) + "</label>" +
+    '<small>' + esc(hint) + "</small></div>" +
+    '<div class="app-log-field-control"><div class="app-log-input-unit">' +
+      '<input id="' + esc(inputId) + '" type="number" inputmode="decimal" data-value="' + esc(key) + '" value="' + esc(num) + '" min="' + esc(String(meta.min)) +
+      '" max="' + esc(String(meta.max)) + '" step="' + esc(String(meta.step || "1")) + '" aria-label="' + esc(label + "（" + unit + "）") + '">' +
+      '<span class="app-log-unit" aria-hidden="true">' + esc(unit) + "</span>" +
+    "</div></div></div>";
+}
+
+function renderAppLogOverviewHtml() {
+  return '<section class="app-log-overview" id="appLogOverview" aria-label="App 本机日志总览">' +
+    '<div class="app-log-overview-top">' +
+      '<span class="app-log-glyph pref">总</span>' +
+      '<div class="app-log-overview-title"><h3>App 本机日志总览</h3><div class="desc">应用、直播间、翻译、远程调度、隧道、审计等本机日志共用一套全局轮转策略；远程 Agent 的日志策略、占用统计与手动清理请在 Agent 面板单独管理。</div></div>' +
+      '<span class="fill"></span>' +
+      '<span class="pill" id="appLogOverviewPill">读取统计中…</span>' +
+    "</div>" +
+    '<div class="app-log-ov-main">' +
+      '<span class="app-log-ov-used" id="appLogTotalUsed">—</span>' +
+      '<span class="app-log-ov-total" id="appLogTotalBudget">正在读取本机日志占用…</span>' +
+      '<span class="fill"></span>' +
+      '<button class="btn sm ghost" type="button" data-refresh-app-log title="重新读取本机日志占用统计（不保存设置）">刷新统计</button>' +
+    "</div>" +
+    '<div class="app-log-usage-bar" id="appLogUsageBar" hidden><i id="appLogUsageBarFill" style="width:0%"></i></div>' +
+    '<div class="app-log-ov-facts" id="appLogOverviewFacts"></div>' +
+    '<div class="app-log-policy-summary" id="appLogPolicySummary"></div>' +
+    "</section>";
+}
+
+function renderAppLogPolicyCardHtml(values) {
+  return '<section class="app-log-policy-card" id="logPolicyBox">' +
+    '<div class="app-log-card-head"><span class="app-log-glyph pref">轮</span><div><h3>本机日志轮转策略</h3>' +
+      '<div class="desc">全局策略：决定本机各类日志何时切出新文件、保留多少份与多少天。只显示当前模式实际使用的字段；保存后对之后写入的本机日志立即生效。</div></div></div>' +
+    '<div class="app-log-fields">' +
+      appLogFieldHtml("log_rotation", values) +
+      appLogFieldHtml("log_max_bytes_mb", values) +
+      appLogFieldHtml("log_max_days", values) +
+      appLogFieldHtml("log_keep_files", values) +
+    "</div>" +
+    '<div id="logRulePreview" class="app-log-rule-preview" role="status" aria-live="polite"></div>' +
+    "</section>";
+}
+
+function appLogPolicyValues() {
+  const box = $("#logPolicyBox");
+  const saved = normalizedValues((settingsState.data && settingsState.data.values) || {});
+  const savedMode = saved.log_rotation === "daily" || saved.log_rotation === "both" ? saved.log_rotation : "size";
+  const fallback = { mode: savedMode, mb: Number(saved.log_max_bytes_mb), days: Number(saved.log_max_days), keep: Number(saved.log_keep_files) };
+  if (!box) return { mode: fallback.mode, mb: fallback.mb, days: fallback.days, keep: fallback.keep, saved: fallback };
+  const sel = box.querySelector('[data-value="log_rotation"]');
+  const mode = sel ? (sel.value === "daily" || sel.value === "both" ? sel.value : "size") : fallback.mode;
+  const numVal = (key, fb) => {
+    const el = box.querySelector('[data-value="' + key + '"]');
+    if (!el) return fb;
+    const raw = String(el.value == null ? "" : el.value).trim();
+    if (raw === "") return NaN;
+    const n = Number(raw);
+    return isFinite(n) ? n : NaN;
+  };
+  return {
+    mode: mode,
+    mb: numVal("log_max_bytes_mb", fallback.mb),
+    days: numVal("log_max_days", fallback.days),
+    keep: numVal("log_keep_files", fallback.keep),
+    saved: fallback,
+  };
+}
+
+function appLogPolicyDirty(pv) {
+  const s = pv.saved;
+  if (!s) return false;
+  if (pv.mode !== s.mode) return true;
+  const diff = (a, b) => !Number.isFinite(a) || !Number.isFinite(Number(b)) || a !== Number(b);
+  return diff(pv.mb, s.mb) || diff(pv.days, s.days) || diff(pv.keep, s.keep);
+}
+
+/* 规则预览/总览共用同一份策略推导，确保文字与单位真实反映后端语义（MiB=1024×1024 字节）。 */
+function appLogPolicyInfo(pv) {
+  const mode = pv.mode === "daily" || pv.mode === "both" ? pv.mode : "size";
+  const mbOk = Number.isFinite(pv.mb) && pv.mb >= 1 && pv.mb <= 1024 && Math.floor(pv.mb) === pv.mb;
+  const daysOk = Number.isFinite(pv.days) && pv.days >= 1 && pv.days <= 365 && Math.floor(pv.days) === pv.days;
+  const keepOk = Number.isFinite(pv.keep) && pv.keep >= 1 && pv.keep <= 20 && Math.floor(pv.keep) === pv.keep;
+  const modeLabel = mode === "daily" ? "按日期" : mode === "both" ? "按大小和日期" : "按文件大小";
+  let summaryParts = [];
+  let previewHtml = "";
+  let invalid = false;
+  if (mode === "size") {
+    if (mbOk && keepOk) {
+      const archives = Math.max(0, pv.keep - 1);
+      const maxPer = Number((pv.mb * pv.keep).toFixed(2));
+      previewHtml = "当前规则：单个日志文件达到 <b>" + esc(String(pv.mb)) + " MiB</b> 时切出新文件；每个日志最多保留 <b>" + esc(String(pv.keep)) +
+        " 个文件（含正在写入）</b>，即当前正在写入 1 份 + 历史归档 <b>" + esc(String(archives)) + "</b> 份；理论最大约 <b>" + esc(String(maxPer)) +
+        " MiB/类</b>。按文件大小模式不按天数删除归档，保留天数不参与本模式。";
+    } else {
+      invalid = true;
+      previewHtml = "按文件大小：请填写有效的<b>单个日志大小上限</b>（1–1024 的整数，MiB）和<b>保留历史文件数</b>（1–20 的整数，含正在写入）。";
+    }
+    summaryParts = [
+      mbOk ? pv.mb + " MiB/文件" : "大小上限待填写",
+      keepOk ? "每类最多 " + pv.keep + " 个文件（含正在写入）" : "保留文件数待填写",
+    ];
+  } else if (mode === "daily") {
+    if (daysOk) {
+      previewHtml = "当前规则：本地自然日变化后切出新文件，每天最多一个当前文件；只保留最近 <b>" + esc(String(pv.days)) +
+        " 天</b>内修改过的日志文件，更早的日期归档会被删除。此模式不使用大小上限；为防磁盘占满，归档槽位仍沿用内部保留值（含正在写入）。";
+    } else {
+      invalid = true;
+      previewHtml = "按日期：请填写有效的<b>日志保留天数</b>（1–365 的整数，天）。";
+    }
+    summaryParts = [daysOk ? "保留最近 " + pv.days + " 天" : "保留天数待填写", "归档槽位沿用内部保留值"];
+  } else {
+    if (mbOk && daysOk && keepOk) {
+      const archives = Math.max(0, pv.keep - 1);
+      const maxPer = Number((pv.mb * pv.keep).toFixed(2));
+      previewHtml = "当前规则：单个日志文件达到 <b>" + esc(String(pv.mb)) + " MiB</b> 或本地自然日变化，任一满足即切出新文件；每个日志最多保留 <b>" + esc(String(pv.keep)) +
+        " 个文件（含正在写入）</b>，即当前正在写入 1 份 + 历史归档 <b>" + esc(String(archives)) + "</b> 份；历史归档超过 <b>" + esc(String(pv.days)) +
+        " 天</b>也会被删除；理论最大约 <b>" + esc(String(maxPer)) + " MiB/类</b>（实际受天数清理影响可能更小）。";
+    } else {
+      invalid = true;
+      previewHtml = "按大小和日期：请填写有效的<b>单个日志大小上限</b>（1–1024 的整数，MiB）、<b>日志保留天数</b>（1–365 的整数，天）和<b>保留历史文件数</b>（1–20 的整数，含正在写入）。";
+    }
+    summaryParts = [
+      mbOk ? pv.mb + " MiB/文件" : "大小上限待填写",
+      keepOk ? "每类最多 " + pv.keep + " 个文件（含正在写入）" : "保留文件数待填写",
+      daysOk ? "保留最近 " + pv.days + " 天" : "保留天数待填写",
+    ];
+  }
+  const perLogBytes = mode !== "daily" && mbOk && keepOk ? pv.mb * 1024 * 1024 * pv.keep : null;
+  return { mode: mode, modeLabel: modeLabel, summary: modeLabel + " · " + summaryParts.join(" · "), previewHtml: previewHtml, invalid: invalid, perLogBytes: perLogBytes };
+}
+
+function appLogPolicySummaryHtml(info, dirty) {
+  let note = "";
+  if (info.invalid) note = "当前输入不完整，请先补全有效的策略参数";
+  else if (dirty) note = "表单有未保存的日志策略修改，保存后才会实际生效";
+  return '<span class="app-log-policy-label">策略摘要</span><span>' + esc(info.summary) + "</span>" +
+    (note ? '<span class="app-log-policy-dirty">' + esc(note) + "</span>" : "");
+}
+
+/* 策略预算用显式 MiB 展示，与输入后缀/规则预览一致（后端按 1024×1024 字节计）。 */
+function appLogMiB(mib) {
+  const n = Number(mib);
+  if (!isFinite(n)) return "—";
+  return (Math.abs(n - Math.round(n)) < 1e-9 ? String(Math.round(n)) : n.toFixed(2).replace(/\.?0+$/, "")) + " MiB";
+}
+
+function updateAppLogOverviewPolicy(pv) {
+  pv = pv || appLogPolicyValues();
+  const info = appLogPolicyInfo(pv);
+  const dirty = appLogPolicyDirty(pv);
+  const cache = appLogStatsCache;
+  const summary = $("#appLogPolicySummary");
+  if (!cache) {
+    if (summary) summary.innerHTML = appLogPolicySummaryHtml(info, dirty);
+    return;
+  }
+  const groups = Array.isArray(cache.groups) ? cache.groups : [];
+  const logicalTotal = groups.reduce((n, g) => n + (Number(g.logical_files) || 0), 0);
+  const used = Number(cache.total_bytes) || 0;
+  const fileCount = Number(cache.file_count) || 0;
+  const activeCount = groups.reduce((n, g) => n + ((Array.isArray(g.files) ? g.files : []).filter(f => f && f.current).length), 0);
+  const perLog = info.perLogBytes;
+  const budget = perLog != null ? perLog * logicalTotal : null;
+
+  const usedEl = $("#appLogTotalUsed");
+  if (usedEl) usedEl.textContent = fmtSize(used);
+  const budgetEl = $("#appLogTotalBudget");
+  if (budgetEl) {
+    if (budget != null && perLog != null) {
+      budgetEl.textContent = "/ 策略预算约 " + appLogMiB(pv.mb * pv.keep * logicalTotal) + "（" + logicalTotal + " 个逻辑日志 × " + appLogMiB(pv.mb * pv.keep) + "/类）";
+      budgetEl.title = "按当前策略与现有逻辑日志数估算：单个日志最多保留 " + pv.mb + " MiB × " + pv.keep + " 个文件槽位；实际占用可能因按天清理或尚未写满而更小。";
+    } else if (pv.mode === "daily") {
+      budgetEl.textContent = "/ 按日期保留 " + (Number.isFinite(pv.days) ? pv.days + " 天" : "天数待填写") + "（无大小预算）";
+      budgetEl.title = "按日期模式不使用大小上限；只保留最近设置天数内修改过的归档，归档槽位仍沿用内部保留值。";
+    } else {
+      budgetEl.textContent = "/ 策略预算待补全参数";
+      budgetEl.title = "";
+    }
+  }
+  const bar = $("#appLogUsageBar");
+  const fill = $("#appLogUsageBarFill");
+  if (bar && fill) {
+    if (budget != null && budget > 0) {
+      const pct = Math.min(100, used / budget * 100);
+      bar.hidden = false;
+      fill.style.width = pct.toFixed(2) + "%";
+      bar.className = "app-log-usage-bar" + (used > budget ? " bad" : pct >= 85 ? " warn" : "");
+    } else {
+      bar.hidden = true;
+      fill.style.width = "0%";
+      bar.className = "app-log-usage-bar";
+    }
+  }
+  const facts = $("#appLogOverviewFacts");
+  if (facts) {
+    const parts = [fileCount + " 个日志文件", logicalTotal + " 个逻辑日志", activeCount + " 个正在写入"];
+    if (budget != null && budget > 0) parts.push("预算使用率 " + (used / budget * 100).toFixed(1) + "%");
+    facts.innerHTML = parts.map(p => "<span>" + esc(p) + "</span>").join("");
+  }
+  if (summary) summary.innerHTML = appLogPolicySummaryHtml(info, dirty);
+
+  const pill = $("#appLogOverviewPill");
+  if (pill) {
+    let cls = "pill ok";
+    let text = "轮转策略生效中";
+    if (info.invalid || dirty) { cls = "pill warn"; text = "策略预览（未保存）"; }
+    else if (budget != null && budget > 0 && used > budget) { cls = "pill bad"; text = "超出策略预算估算"; }
+    else if (budget != null && budget > 0 && used / budget >= 0.85) { cls = "pill warn"; text = "接近策略预算"; }
+    else if (!fileCount) { cls = "pill"; text = "暂无本机日志"; }
+    pill.className = cls;
+    pill.textContent = text;
+  }
+}
+
+function renderAppLogOverviewLoading() {
+  const pill = $("#appLogOverviewPill");
+  if (pill) { pill.className = "pill"; pill.textContent = "读取统计中…"; }
+  const usedEl = $("#appLogTotalUsed");
+  if (usedEl) usedEl.textContent = "—";
+  const budgetEl = $("#appLogTotalBudget");
+  if (budgetEl) budgetEl.textContent = "正在读取本机日志占用…";
+  const bar = $("#appLogUsageBar");
+  if (bar) bar.hidden = true;
+  const facts = $("#appLogOverviewFacts");
+  if (facts) facts.innerHTML = "";
+  updateAppLogOverviewPolicy();
+}
+
+function renderAppLogOverviewError(msg) {
+  const pill = $("#appLogOverviewPill");
+  if (pill) { pill.className = "pill bad"; pill.textContent = "统计读取失败"; }
+  const usedEl = $("#appLogTotalUsed");
+  if (usedEl) usedEl.textContent = "—";
+  const budgetEl = $("#appLogTotalBudget");
+  if (budgetEl) budgetEl.textContent = "无法读取本机日志占用";
+  const bar = $("#appLogUsageBar");
+  if (bar) bar.hidden = true;
+  const facts = $("#appLogOverviewFacts");
+  if (facts) facts.innerHTML = '<span class="app-log-overview-error">读取失败：' + esc(msg || "请求失败") + "</span>";
+  updateAppLogOverviewPolicy();
+}
+
+function updateLogPolicyUI() {
+  const box = $("#logPolicyBox");
+  if (!box) return;
+  const sel = box.querySelector('[data-value="log_rotation"]');
+  if (!sel) return;
+  const mode = sel.value === "daily" || sel.value === "both" ? sel.value : "size";
+  box.querySelectorAll("[data-log-mode]").forEach(row => {
+    row.hidden = !String(row.dataset.logMode || "").split(/\s+/).includes(mode);
+  });
+  const pv = appLogPolicyValues();
+  const info = appLogPolicyInfo(pv);
+  const prev = $("#logRulePreview");
+  if (prev) {
+    prev.innerHTML = info.previewHtml;
+    prev.className = "app-log-rule-preview" + (info.invalid ? " invalid" : "");
+  }
+  updateAppLogOverviewPolicy(pv);
+}
+
+function appLogTypeCardHtml(g) {
+  const id = String(g.id || "");
+  const meta = APP_LOG_GROUP_META[id] || { glyph: "志", tone: "info", label: "本机日志", desc: "本机日志文件" };
+  const label = String(g.label || meta.label || id || "日志");
+  const files = (Array.isArray(g.files) ? g.files.slice() : []).sort((a, b) =>
+    (Number(b.current) || 0) - (Number(a.current) || 0) ||
+    (Number(b.modified_at) || 0) - (Number(a.modified_at) || 0) ||
+    String(a.name || "").localeCompare(String(b.name || ""))
+  );
+  const fileCount = Number(g.file_count) || files.length;
+  const totalBytes = Number(g.total_bytes) || 0;
+  const activeBytes = Number(g.active_bytes) || 0;
+  const logicalNum = Number(g.logical_files);
+  const logicalText = Number.isFinite(logicalNum) ? String(logicalNum) : "—";
+  const currentFiles = files.filter(f => f && f.current);
+  const archiveCount = files.filter(f => f && !f.current).length;
+  const currentCount = currentFiles.length;
+  const lastMod = Number(g.last_modified) || 0;
+  const updated = lastMod ? new Date(lastMod * 1000).toLocaleString("zh-CN", { hour12: false }) : "—";
+  const currentNames = currentFiles.map(f => String(f.name || "")).filter(Boolean);
+  const currentSub = currentCount ? currentNames.join("、") : "无正在写入文件";
+  const rows = files.length ? files.map(f => {
+    const isCur = !!f.current;
+    const badge = isCur ? '<span class="app-log-badge current">正在写入</span>' : '<span class="app-log-badge archive">历史归档</span>';
+    const when = Number(f.modified_at) ? new Date(Number(f.modified_at) * 1000).toLocaleString("zh-CN", { hour12: false }) : "—";
+    const name = String(f.name || "");
+    return '<div class="app-log-file-row" role="listitem">' +
+      '<span class="app-log-file-name" title="' + esc(name) + '">' + esc(name) + "</span>" + badge +
+      '<span class="app-log-file-time" title="修改时间 ' + esc(when) + '">' + esc(when) + "</span>" +
+      '<span class="app-log-file-size">' + esc(fmtSize(f.size)) + "</span></div>";
+  }).join("") : '<div class="app-log-file-empty">该类型暂无日志文件</div>';
+  const disabled = fileCount <= 0 ? " disabled" : "";
+  return '<section class="app-log-type-card" data-log-group="' + esc(id) + '">' +
+    '<div class="app-log-card-head"><span class="app-log-glyph ' + esc(meta.tone) + '">' + esc(meta.glyph) + "</span>" +
+      '<div><h4>' + esc(label) + '</h4><div class="desc">' + esc(meta.desc) + "</div></div>" +
+      (currentCount ? '<span class="pill ok app-log-type-pill">正在写入 ' + esc(String(currentCount)) + "</span>" : '<span class="pill app-log-type-pill">无文件</span>') +
+    "</div>" +
+    '<div class="app-log-type-stats">' +
+      '<div class="app-log-stat"><span>占用合计</span><b>' + esc(fmtSize(totalBytes)) + "</b><small>当前写入 " + esc(fmtSize(activeBytes)) + "</small></div>" +
+      '<div class="app-log-stat"><span>逻辑文件数</span><b>' + esc(logicalText) + " 个</b><small>当前与归档按日志名合并计数</small></div>" +
+      '<div class="app-log-stat"><span>当前文件</span><b>' + esc(String(currentCount)) + ' 个</b><small title="' + esc(currentSub) + '">' + esc(currentSub) + "</small></div>" +
+      '<div class="app-log-stat"><span>全部文件</span><b>' + esc(String(fileCount)) + " 个</b><small>历史归档 " + esc(String(archiveCount)) + " 个</small></div>" +
+    "</div>" +
+    '<div class="app-log-files-scroll" role="list" aria-label="' + esc(label) + '文件明细">' + rows + "</div>" +
+    '<div class="app-log-type-foot"><span class="app-log-updated">最后更新 ' + esc(updated) + " · 共 " + esc(String(fileCount)) + ' 个文件</span><span class="fill"></span>' +
+      '<button class="btn sm" type="button" data-save-app-log="' + esc(id) + '"' + disabled + ' title="打包保存该类型本机日志到录像目录的 Logs 文件夹（不保存策略设置）">保存日志</button>' +
+      '<button class="btn sm ghost danger" type="button" data-clear-app-log="' + esc(id) + '"' + disabled + ' title="清理该类型历史归档并原地清空当前文件">清理日志</button>' +
+    "</div></section>";
+}
+
+function bindAppLogUsageEvents(box) {
+  $$("[data-clear-app-log]", box).forEach(btn => btn.addEventListener("click", () => clearAppLogs(btn.dataset.clearAppLog, btn)));
+  $$("[data-save-app-log]", box).forEach(btn => btn.addEventListener("click", () => saveAppLogs(btn.dataset.saveAppLog, btn)));
+  const allBtn = box.querySelector("[data-clear-all-app-logs]");
+  if (allBtn) allBtn.addEventListener("click", () => clearAppLogs("all", allBtn));
+  const saveAll = box.querySelector("[data-save-all-app-logs]");
+  if (saveAll) saveAll.addEventListener("click", () => saveAppLogs("all", saveAll));
+}
+
+function renderAppLogUsage() {
+  const box = $("#logUsageContent");
+  if (!box) return;
+  if (appLogStatsError && !appLogStatsCache) {
+    const errHtml = '<div class="app-log-error-box"><div><b>读取本机日志占用失败</b><span class="muted">' + esc(appLogStatsError) + '</span></div>' +
+      '<button class="btn sm" type="button" data-refresh-app-log>重试</button></div>';
+    setHtml(box, errHtml);
+    return;
+  }
+  const d = appLogStatsCache;
+  if (!d) return;
+  const groups = Array.isArray(d.groups) ? d.groups : [];
+  const cards = groups.map(appLogTypeCardHtml).join("");
+  const totalFiles = Number(d.file_count) || 0;
+  const errBanner = appLogStatsError
+    ? '<div class="app-log-error-box compact"><div><b>刷新统计失败</b><span class="muted">' + esc(appLogStatsError) + "，当前显示上次统计结果</span></div>" +
+      '<button class="btn sm" type="button" data-refresh-app-log>重试</button></div>'
+    : "";
+  const html = errBanner +
+    '<div class="app-log-type-grid">' + (cards || '<div class="app-log-empty-box muted">暂无本机日志类型信息</div>') + "</div>" +
+    '<div class="app-log-actions-bar">' +
+      '<span class="app-log-actions-note">保存日志：再次脱敏并打包 ZIP 到录像目录的 Logs 文件夹；清理日志：删除历史归档并原地清空当前文件，不停止录制。策略修改请使用右上角保存按钮统一提交。</span>' +
+      '<span class="fill"></span>' +
+      '<button class="btn sm" type="button" data-save-all-app-logs' + (totalFiles ? "" : " disabled") + ' title="打包保存全部本机日志到 Logs 文件夹（不保存策略设置）">保存全部日志</button>' +
+      '<button class="btn sm ghost danger" type="button" data-clear-all-app-logs' + (totalFiles ? "" : " disabled") + ' title="清理全部本机日志历史归档并清空当前文件">清理全部本机日志</button>' +
+    "</div>";
+  if (!setHtml(box, html)) return;
+  bindAppLogUsageEvents(box);
+}
+
+async function loadAppLogStats() {
+  const box = $("#logUsageContent");
+  if (!box) return;
+  const seq = ++appLogStatsSeq;
+  appLogStatsError = "";
+  if (appLogStatsCache) {
+    renderAppLogUsage();
+    updateAppLogOverviewPolicy();
+  } else {
+    renderAppLogOverviewLoading();
+    setHtml(box, '<div class="muted app-log-loading">正在读取本机日志占用…</div>');
+  }
+  try {
+    const d = await api("GET", "api/logs/stats");
+    if (seq !== appLogStatsSeq) return;
+    appLogStatsCache = (d && typeof d === "object") ? d : { groups: [], total_bytes: 0, file_count: 0 };
+    appLogStatsError = "";
+    renderAppLogUsage();
+    updateAppLogOverviewPolicy();
+  } catch (e) {
+    if (seq !== appLogStatsSeq) return;
+    appLogStatsError = (e && e.message) ? e.message : "请求失败";
+    renderAppLogUsage();
+    if (appLogStatsCache) {
+      updateAppLogOverviewPolicy();
+      const pill = $("#appLogOverviewPill");
+      if (pill) { pill.className = "pill warn"; pill.textContent = "统计刷新失败（显示上次结果）"; }
+    } else {
+      renderAppLogOverviewError(appLogStatsError);
+    }
+  }
+}
+
+async function saveAppLogs(group, btn) {
+  const label = appLogGroupLabel(group);
+  if (!confirm("确认把「" + label + "」保存到飞牛录像目录的 Logs 文件夹？\n将再次脱敏并生成 ZIP；保存包由您在飞牛文件管理中自行取用，App 与 Agent 不会自动删除。")) return;
+  if (btn) { btn.disabled = true; btn.dataset.old = btn.textContent; btn.textContent = "正在保存…"; }
+  try {
+    const d = await api("POST", "api/logs/save", { group }, { timeoutMs: 60000 });
+    const savedText = (d && d.message) ? String(d.message) : "日志「" + label + "」已保存到录像目录的 Logs 文件夹";
+    toast(savedText, false, { title: "日志已保存", source: "日志与诊断", key: "logs-save:" + group, timeout: 4500, kind: "logs.saved" });
+  } catch (e) { toast("保存失败：" + (e && e.message ? e.message : String(e)), true); }
+  finally { if (btn && btn.isConnected) { btn.disabled = false; btn.textContent = btn.dataset.old || btn.textContent; } }
+}
+
+async function clearAppLogs(group, btn) {
+  const label = appLogGroupLabel(group);
+  const extra = group === "audit" || group === "all" ? "\n审计日志清空后不可恢复，将写入一条新的手动清理审计记录。" : "";
+  const scope = group === "all" ? "全部本机日志的历史归档" : "该类型全部历史归档";
+  if (!confirm("确认清理「" + label + "」？\n将删除" + scope + "，并把正在写入的当前文件原地清空为 0 字节；不会删除配置文件或停止录制。" + extra)) return;
+  if (btn) btn.disabled = true;
+  try {
+    const d = await api("POST", "api/logs/clear", { group: group }, { timeoutMs: 20000 });
+    const clearedText = (d && d.message) ? String(d.message) : "日志「" + label + "」的历史归档已清理";
+    toast(clearedText, false, { title: "日志已清理", source: "日志与诊断", key: "logs-clear:" + group, timeout: 4500, kind: "logs.saved" });
+    await loadAppLogStats();
+  } catch (e) {
+    toast("清理失败：" + (e && e.message ? e.message : String(e)), true);
+  } finally {
+    if (btn && btn.isConnected) btn.disabled = false;
+  }
 }
 
 function renderProxyPlatforms(values) {
@@ -1887,7 +2411,8 @@ async function clearCoverCache() {
     const res = await api("DELETE", "api/covers", undefined, { timeoutMs: 30000 });
     if (settingsState.data) settingsState.data.cover_cache = res.cover_cache || { count: 0, bytes: 0, dir: "" };
     renderCoverCacheInfo();
-    toast("已清除 " + (res.removed || 0) + " 个封面缓存文件" + (res.freed_bytes ? "，释放 " + fmtSize(res.freed_bytes) : ""));
+    toast("已清除 " + (res.removed || 0) + " 个封面缓存文件" + (res.freed_bytes ? "，释放 " + fmtSize(res.freed_bytes) : ""), false,
+      { title: "封面缓存已清理", source: "设置 · 封面与标题", key: "cover-cache-clear", kind: "ui.action_success" });
     await loadRooms(true);
   } catch (e) {
     toast("清除封面缓存失败：" + ((e && e.message) || "未知错误"), true);
@@ -1952,10 +2477,8 @@ function renderSettings() {
   const values = normalizedValues(data.values || {});
   const secrets = data.secrets || {};
 
-  const recordHtml =
-    SETTINGS_BOXES.map(box => '<div class="settings-box"><div class="settings-box-title">' + esc(box.title) + "</div>" +
-      box.fields.map(k => renderValueRow(k, values)).join("") + "</div>").join("") +
-    '<div class="settings-box"><div class="settings-box-title">录像目录与授权</div>' +
+  // “录像目录与授权”置顶：首次使用先确认录像保存位置，再调整分段、保护与重连参数。
+  const directoryBox = '<div class="settings-box settings-storage-box" data-tour="storage-card"><div class="settings-box-title">录像目录与授权</div>' +
       '<div class="form-row"><div class="label"><div class="name">录像保存目录</div><div class="code">录制与存储 / recording_dir</div></div>' +
         '<div class="control"><div class="readonly-val path-val" id="dirRecordings">—</div>' +
         '<div class="help">默认保存在本应用共享目录；也可点击下方按钮，在飞牛系统目录选择器中挑选已有目录并授权读写。目录变更只影响之后的新录制，历史录像仍留在原目录。</div>' +
@@ -1968,6 +2491,9 @@ function renderSettings() {
         '</div></div>' +
       readonlyRow("数据目录", "录制与存储 / data_dir", "dirData", "path-val", "应用配置、数据库与日志的保存位置，不可在此修改。") +
     "</div>";
+  const recordHtml = directoryBox +
+    SETTINGS_BOXES.map(box => '<div class="settings-box"><div class="settings-box-title">' + esc(box.title) + "</div>" +
+      box.fields.map(k => renderValueRow(k, values)).join("") + "</div>").join("");
 
   const accountsHtml =
     '<p class="group-desc">SOOP 支持账号密码自动登录，并在登录成功或 Cookie 失效时获取新 Cookie 回写保存；抖音、B站、PandaTV 以手动填写 Cookie 为主。Cookie、账号与密码仅在本机加密保存，界面不回显明文，也不会写入日志。</p>' +
@@ -2040,13 +2566,16 @@ function renderSettings() {
     '<div class="settings-subgroup" data-subgroup="cover">' + coverHtml + "</div>" +
     '<div class="settings-subgroup" data-subgroup="translate">' + translateHtml + "</div>";
   const logHtml =
-    '<p class="group-desc">日志轮转与诊断设置：可选择按文件大小、按日期或两者同时轮转。日志查看已统一到顶部“日志”页面，并按应用、远程 Agent、远程 Hysteria、远程任务、组件更新和房间日志分类筛选。</p>' +
-    '<div class="settings-box"><div class="settings-box-title">日志轮转</div>' +
-      renderValueRow("log_rotation", values) +
-      renderValueRow("log_max_bytes_mb", values) +
-      renderValueRow("log_max_days", values) +
-      renderValueRow("log_keep_files", values) +
-    '</div><div class="settings-box"><div class="settings-box-title">诊断说明</div><p class="about-desc">日志中的 Cookie、密码、Token、Authorization 和 URL 查询参数会自动脱敏；超过读取上限时日志页只读取尾部最近内容，避免长日志导致页面卡顿。</p></div>';
+    '<p class="group-desc">App 本机日志只管理飞牛 App 自身：应用、直播间、翻译、远程调度、隧道、审计等本机日志共用下面这一套全局轮转策略；远程 Agent 的日志策略、占用统计与手动清理请到远程主机 → Agent 面板 → 日志设置。顶部“日志”页只查看本机应用、翻译与直播间日志，并保留多区域对比。</p>' +
+    renderAppLogOverviewHtml() +
+    renderAppLogPolicyCardHtml(values) +
+    '<section class="app-log-usage-section" id="logUsageBox">' +
+      '<div class="app-log-section-head"><span class="app-log-glyph info">类</span><div class="app-log-section-title"><h3>本机日志类型 · 占用、清理与保存</h3>' +
+        '<div class="desc">按类型查看占用、逻辑文件数、当前写入文件与历史归档；明细区域可滚动。清理前会再次确认；审计日志清理不可恢复，并会追加一条手动清理审计记录。保存日志与清理日志只作用于本机文件，不会停止录制或中断服务。</div></div></div>' +
+      '<div id="logUsageContent" class="app-log-usage-content" aria-live="polite"><div class="muted app-log-loading">正在读取本机日志占用…</div></div>' +
+    "</section>" +
+    '<section class="app-log-policy-card app-log-notes-card"><div class="app-log-card-head"><span class="app-log-glyph diag">诊</span><div><h3>诊断与脱敏说明</h3>' +
+      '<div class="desc">日志中的 Cookie、密码、Token、Authorization 和 URL 查询参数在追加写入时自动脱敏；顶部日志页仅读取尾部最近内容并按行着色，级别为按内容推断，不是服务端结构化字段。清理不会停止录制或中断服务；保存的 ZIP 由您在飞牛文件管理中自行取用，App 与 Agent 不会自动删除。</div></div></div></section>';
 
   const remoteHtml =
     '<p class="group-desc">远程录制通过 Hysteria 2（TLS、Salamander 混淆、端口跳跃、Brutal 拥塞控制）把直播录制任务调度到 Linux x86_64 主机。直播解析仍在本机完成，远程 Agent 直连 CDN 录制，本机按序拉取 TS、校验 SHA-256 后通知远程删除，并按累计时长无损合并 MP4。</p>' +
@@ -2083,6 +2612,12 @@ function renderSettings() {
     '<div class="settings-box"><div class="settings-box-title">说明</div>' +
       '<p class="about-desc">直播录传用于在飞牛 NAS 上本地值守并录制 B站、抖音、SOOP、PandaTV 的直播。开播后直接写入归档目录「平台显示名/主播名/YYYY-MM-DD/主播名_日期_时间_NNN.ts」，每段录满后立即生成下一个序号，并把已完成分段无损转成同名 .mp4。下播停止并保留最后的文件，录像保存在 NAS 本地，不上传云端。</p>' +
       '<p class="about-desc">设置保存后即时生效；分段时长等录制参数对正在进行的录制在下次开始时生效。平台接口可能随时调整，请遵守当地法律法规与平台条款，仅录制有权录制的内容。</p>' +
+    "</div>" +
+    '<div class="settings-box"><div class="settings-box-title">新手引导</div>' +
+      '<div class="form-row"><div class="label"><div class="name">首次使用引导</div><div class="code">关于 / onboarding</div></div>' +
+        '<div class="control"><div class="help">重新查看四步新手引导：录像保存目录、添加直播间、概览录制模块、远程主机与风险提示。只重置引导进度，不会修改录像目录、直播间、通知或远程主机配置。</div>' +
+          '<div class="toolbar mt8"><button class="btn sm ghost" type="button" id="btnRestartOnboarding" data-restart-onboarding>重新查看新手引导</button></div>' +
+        '</div></div>' +
     "</div>";
 
   form.innerHTML =
@@ -2094,6 +2629,8 @@ function renderSettings() {
     '<div class="settings-group" data-group="logs">' + logHtml + "</div>" +
     '<div class="settings-group" data-group="about">' + aboutHtml + "</div>";
   applySettingsGroup();
+  updateLogPolicyUI();
+  loadAppLogStats();
   applySystemInfo();
   renderProxyTestResult();
   renderCoverCacheInfo();
@@ -2109,6 +2646,7 @@ function applySettingsData(data) {
   settingsState.dirty = false;
   hideSettingsError();
   renderSettings();
+  loadAppLogStats();
 }
 
 function applyStorageInfo() {
@@ -2177,13 +2715,16 @@ async function loadStorage(opts) {
 
 async function pickRecordingDirectory() {
   if (state.storageBusy) return;
+  const touring = onboardingTourIsActive();
   const sdk = await hostSdk();
   if (!sdk || typeof sdk.pickUserFile !== "function") {
-    toast("无法打开目录选择器：请从飞牛桌面或飞牛 App 打开本应用，并确认系统与应用版本支持目录授权。", true);
+    const msg = "无法打开目录选择器：请从飞牛桌面或飞牛 App 打开本应用，并确认系统与应用版本支持目录授权。";
+    if (touring) { state.onboardingError = msg + " 也可以使用引导气泡中的确认当前目录按钮。"; renderOnboardingTour(); } else toast(msg, true);
     return;
   }
   if (sdk.isStandaloneWeb === true) {
-    toast("当前是独立浏览器页面，无法直接弹出飞牛目录选择器；请从飞牛桌面或飞牛 App 打开本应用。", true);
+    const msg = "当前是独立浏览器页面，无法直接弹出飞牛目录选择器；请从飞牛桌面或飞牛 App 打开本应用。";
+    if (touring) { state.onboardingError = msg + " 也可以使用引导气泡中的确认当前目录按钮。"; renderOnboardingTour(); } else toast(msg, true);
     return;
   }
   state.storageBusy = true;
@@ -2199,20 +2740,26 @@ async function pickRecordingDirectory() {
   } catch (e) {
     state.storageBusy = false;
     applyStorageInfo();
-    toast("打开目录选择器失败：" + (e && e.message ? e.message : String(e)), true);
+    const msg = "打开目录选择器失败：" + (e && e.message ? e.message : String(e));
+    if (touring) { state.onboardingError = msg; renderOnboardingTour(); } else toast(msg, true);
     return;
   }
   state.storageBusy = false;
   applyStorageInfo();
-  if (!result) return; /* 用户取消 */
+  if (!result) {
+    if (touring) { state.onboardingNotice = "已取消选择，当前录像目录未更改。"; renderOnboardingTour(); }
+    return; /* 用户取消 */
+  }
   if (result.code !== 0) {
-    toast("目录选择未完成：" + String(result.msg || "未获得目录授权"), true);
+    const msg = "目录选择未完成：" + String(result.msg || "未获得目录授权");
+    if (touring) { state.onboardingError = msg; renderOnboardingTour(); } else toast(msg, true);
     return;
   }
   const paths = Array.isArray(result.data) ? result.data : (typeof result.data === "string" ? [result.data] : []);
   const selected = String(paths[0] || "").trim();
   if (!selected) {
-    toast("没有返回已授权目录，请重新选择并在系统弹窗中确认授权。", true);
+    const msg = "没有返回已授权目录，请重新选择并在系统弹窗中确认授权。";
+    if (touring) { state.onboardingError = msg; renderOnboardingTour(); } else toast(msg, true);
     return;
   }
   state.storageBusy = true;
@@ -2221,10 +2768,14 @@ async function pickRecordingDirectory() {
     const res = await api("PUT", "api/storage/recording-dir", { path: selected });
     state.storage = res;
     state.storageError = "";
-    toast((res && res.message) || "录像目录已更新");
-    await loadHealth().catch(() => {});
+    if (touring) await onboardingAfterDirectoryChanged();
+    else {
+      toast((res && res.message) || "录像目录已更新");
+      await loadHealth().catch(() => {});
+    }
   } catch (e) {
-    toast("设置录像目录失败：" + (e && e.message ? e.message : String(e)), true);
+    const msg = "设置录像目录失败：" + (e && e.message ? e.message : String(e));
+    if (onboardingTourIsActive()) { state.onboardingError = msg; renderOnboardingTour(); } else toast(msg, true);
   } finally {
     state.storageBusy = false;
     applyStorageInfo();
@@ -2234,8 +2785,9 @@ async function pickRecordingDirectory() {
 
 async function resetRecordingDirectory() {
   if (state.storageBusy) return;
+  const touring = onboardingTourIsActive();
   if (!state.storage || !state.storage.is_custom) {
-    toast("当前已经是默认共享录像目录");
+    if (touring) { state.onboardingNotice = "当前已经是默认共享录像目录。"; renderOnboardingTour(); } else toast("当前已经是默认共享录像目录");
     return;
   }
   if (!confirm("确定恢复默认共享录像目录吗？\n\n只影响之后的新录制；已经存在的历史录像会保留在原目录，不会自动移动或删除。")) return;
@@ -2245,15 +2797,461 @@ async function resetRecordingDirectory() {
     const res = await api("DELETE", "api/storage/recording-dir");
     state.storage = res;
     state.storageError = "";
-    toast((res && res.message) || "已恢复默认共享录像目录");
-    await loadHealth().catch(() => {});
+    if (touring) await onboardingAfterDirectoryChanged();
+    else {
+      toast((res && res.message) || "已恢复默认共享录像目录");
+      await loadHealth().catch(() => {});
+    }
   } catch (e) {
-    toast("恢复默认目录失败：" + (e && e.message ? e.message : String(e)), true);
+    const msg = "恢复默认目录失败：" + (e && e.message ? e.message : String(e));
+    if (onboardingTourIsActive()) { state.onboardingError = msg; renderOnboardingTour(); } else toast(msg, true);
   } finally {
     state.storageBusy = false;
     applyStorageInfo();
     applySystemInfo();
   }
+}
+
+/* ------------------------------ 真实页面高亮新手引导 ------------------------------ */
+/* 不再复制页面或显示大弹窗：自动进入真实视图，用遮罩缺口、高亮框和气泡讲解。 */
+const ONBOARDING_TOUR = { active: false, step: 1, phase: 0, seq: 0, openedModal: false };
+
+function onboardingTourIsActive() {
+  return ONBOARDING_TOUR.active && !!(state.onboarding && state.onboarding.status === "pending");
+}
+
+function onboardingTourFeedbackHtml() {
+  return (state.onboardingError ? '<div class="tour-feedback bad" role="alert"><b>操作未完成：</b>' + esc(state.onboardingError) + "</div>" : "") +
+    (state.onboardingNotice ? '<div class="tour-feedback info" role="status">' + esc(state.onboardingNotice) + "</div>" : "");
+}
+
+function onboardingTourDirectoryStatus() {
+  const ob = state.onboarding || {};
+  const st = state.storage;
+  const confirmed = ob.directory_confirmed === true;
+  if (!st) {
+    return state.storageError
+      ? '<div class="tour-dir-box bad"><b>读取录像目录状态失败：</b>' + esc(state.storageError) + "</div>"
+      : '<div class="tour-dir-box loading"><span class="spinner" aria-hidden="true"></span>正在读取真实录像目录状态…</div>';
+  }
+  const shown = String(st.recording_dir_display || st.recording_dir || "—");
+  const kind = st.is_custom ? "自定义目录（飞牛已授权）" : "默认共享目录（无需额外授权）";
+  let html = '<div class="tour-dir-box"><div class="tour-dir-caption">真实当前录像目录</div><code class="tour-dir-path">' + esc(shown) + '</code><div class="tour-dir-kind">' + esc(kind) + "</div></div>";
+  if (confirmed) {
+    html += '<div class="tour-confirmed" role="status"><span aria-hidden="true">✓</span><div><b>目录已确认，可以继续</b><div>' + esc(ob.directory_path || shown) + "</div></div></div>";
+  }
+  return html;
+}
+
+function onboardingTourTooltipData(step, phase) {
+  const ob = state.onboarding || {};
+  const busy = state.onboardingBusy === true || state.onboardingDirBusy === true || state.storageBusy === true;
+  const feedback = onboardingTourFeedbackHtml();
+  const disabled = busy ? " disabled" : "";
+  if (step === 1) {
+    const confirmed = ob.directory_confirmed === true;
+    const st = state.storage;
+    let body = '<p class="tour-lead">直播录像会保存到下方真实设置页高亮的目录。请直接在真实卡片中点击“选择录像目录…”或“恢复默认共享目录”，也可以使用下面的确认按钮。</p>' + onboardingTourDirectoryStatus() + feedback;
+    let actions = "";
+    if (st && !confirmed) {
+      const isCustom = st.is_custom === true;
+      actions += '<button type="button" class="btn tour-next-btn" data-tour-confirm-current' + disabled + '>' + (isCustom ? "确认使用当前已配置目录" : "确认使用默认共享目录") + '</button>';
+    }
+    if (state.storageError && !st) actions += '<button type="button" class="btn ghost" data-tour-retry-storage' + disabled + '>重新读取状态</button>';
+    actions += '<button type="button" class="btn ghost tour-next-btn" data-tour-next' + (confirmed && !busy ? "" : " disabled") + '>下一步</button>';
+    return {
+      eyebrow: "第 1 / 4 步 · 必须完成", title: "先设置录像保存目录", placement: "bottom", interactive: true, body, actions,
+      note: "此步骤不可跳过；Esc 和点击空白处不会关闭。",
+    };
+  }
+  if (step === 2 && phase === 0) {
+    return {
+      eyebrow: "第 2 / 4 步 · 1 / 2", title: "从这里添加直播间", placement: "bottom", interactive: false,
+      body: '<p class="tour-lead">高亮的是真实直播间页面右上角的蓝色“＋ 添加直播间”按钮。点击后会打开实际的添加直播间窗口。</p>' +
+        '<div class="tour-points"><div><b>①</b> 粘贴直播间标准长链接</div><div><b>②</b> 选择画质、本机或远程录制，可填备注名</div><div><b>③</b> 点击添加，弹窗内会显示真实结果</div></div>' +
+        '<p class="tour-small">支持 SOOP、PandaTV、B站、抖音长链接；B站/抖音分享短链请改用标准长链接。</p>' + feedback,
+      actions: '<button type="button" class="tour-skip" data-tour-skip' + disabled + '>跳过引导</button><button type="button" class="btn ghost" data-tour-back' + disabled + '>上一步</button><button type="button" class="btn tour-next-btn" data-tour-next' + disabled + '>下一步：查看添加窗口</button>',
+    };
+  }
+  if (step === 2 && phase === 1) {
+    return {
+      eyebrow: "第 2 / 4 步 · 2 / 2", title: "在真实窗口里填写直播间信息", placement: "right", interactive: false,
+      body: '<p class="tour-lead">现在打开的就是实际的“添加直播间”弹窗。填写顺序：</p>' +
+        '<div class="tour-points"><div><b>①</b> 在“直播间地址”粘贴标准长链接</div><div><b>②</b> 选择录制画质、本机或远程录制，可填写备注名</div><div><b>③</b> 点击蓝色“添加”按钮，结果会显示在弹窗内</div></div>' +
+        '<p class="tour-small">这一步只展示真实窗口，不会写入测试直播间；不需要实际提交。支持四平台长链接，短链请改用标准长链接。</p>' + feedback,
+      actions: '<button type="button" class="tour-skip" data-tour-skip' + disabled + '>跳过引导</button><button type="button" class="btn ghost" data-tour-back' + disabled + '>上一步</button><button type="button" class="btn tour-next-btn" data-tour-next' + disabled + '>下一步：查看概览</button>',
+    };
+  }
+  if (step === 3 && phase === 0) {
+    return {
+      eyebrow: "第 3 / 4 步 · 1 / 2", title: "正在录制", placement: "right", interactive: false,
+      body: '<p class="tour-lead">高亮的是真实概览页的“正在录制”模块：</p>' +
+        '<div class="tour-points plain"><div>· 显示此刻正在进行中的录制任务和实时状态</div><div>· 直播间开播并成功起录后会出现在这里</div><div>· 当前没有任务时显示“暂无进行中的录制”</div></div>' + feedback,
+      actions: '<button type="button" class="tour-skip" data-tour-skip' + disabled + '>跳过引导</button><button type="button" class="btn ghost" data-tour-back' + disabled + '>上一步</button><button type="button" class="btn tour-next-btn" data-tour-next' + disabled + '>下一步：历史录制</button>',
+    };
+  }
+  if (step === 3 && phase === 1) {
+    return {
+      eyebrow: "第 3 / 4 步 · 2 / 2", title: "历史录制", placement: "left", interactive: false,
+      body: '<p class="tour-lead">高亮的是真实概览页的“历史录制”模块：</p>' +
+        '<div class="tour-points plain"><div>· 显示已经完成或结束的录像记录</div><div>· 按主播与日期合并，包含开始时间、时长、大小</div><div>· 可播放录像、打开所在目录，或删除不需要的记录</div></div>' + feedback,
+      actions: '<button type="button" class="tour-skip" data-tour-skip' + disabled + '>跳过引导</button><button type="button" class="btn ghost" data-tour-back' + disabled + '>上一步</button><button type="button" class="btn tour-next-btn" data-tour-next' + disabled + '>下一步：远程主机</button>',
+    };
+  }
+  const enabled = state.remoteFeatureEnabled === true;
+  return {
+    eyebrow: "第 4 / 4 步 · 风险提示", title: enabled ? "远程主机与使用风险" : "远程主机是可选功能，请先了解风险", placement: "bottom", interactive: false,
+    body: '<p class="tour-lead">' + (enabled ? "远程功能当前已启用，高亮的是真实远程主机页面。请继续注意以下使用边界：" : "不启用远程主机也可以在本机正常检测开播并录制。高亮的是真实远程主机页面的风险确认区域；本引导不会替你勾选同意或点击启用。") + '</p>' +
+      '<div class="tour-points compact"><div>· <b>资源：</b>持续消耗远程 CPU、内存、磁盘、上行带宽和公网流量</div><div>· <b>权限：</b>安装需 root，会注册 systemd、写防火墙规则并占用 UDP 端口</div><div>· <b>凭据：</b>Agent Token、TLS 私钥、认证密码、配对码须妥善保管</div><div>· <b>数据：</b>远程暂存 TS；强制删除可能丢失未拉回分段，删除配置不卸载远端程序</div></div>' +
+      (enabled
+        ? '<p class="tour-small">请继续遵守以上使用边界；停用或删除主机前，请确认没有正在进行的远程任务。</p>'
+        : '<p class="tour-small">如需要启用，请在引导结束后于本页真实风险确认中自行勾选并点击“启用远程主机”。</p>') + feedback,
+    actions: '<button type="button" class="tour-skip" data-tour-skip' + disabled + '>跳过引导</button><button type="button" class="btn ghost" data-tour-back' + disabled + '>上一步</button><button type="button" class="btn tour-next-btn" data-tour-complete' + disabled + '>完成引导</button>',
+  };
+}
+
+function onboardingTourTarget() {
+  if (ONBOARDING_TOUR.step === 1) return $('[data-tour="storage-card"]');
+  if (ONBOARDING_TOUR.step === 2) return ONBOARDING_TOUR.phase === 0 ? $("#btnOpenAddRoom") : $("#addRoomModal .add-room-dialog");
+  if (ONBOARDING_TOUR.step === 3) return $(ONBOARDING_TOUR.phase === 0 ? '[data-tour="recording-panel"]' : '[data-tour="history-panel"]');
+  if (state.remoteFeatureEnabled !== true) {
+    return $("#remoteOnboarding .remote-onboarding-risk") || $("#remoteOnboarding .remote-onboarding-card") || $("#remoteOnboarding");
+  }
+  return $("#remoteMain .remote-head-card") || $("#remoteMain");
+}
+
+function onboardingWaitForTarget(selector, timeoutMs) {
+  return new Promise(resolve => {
+    const started = Date.now();
+    const check = () => {
+      const el = $(selector);
+      if (el && el.getClientRects().length > 0) { resolve(el); return; }
+      if (Date.now() - started >= (timeoutMs || 1800)) { resolve(null); return; }
+      requestAnimationFrame(check);
+    };
+    requestAnimationFrame(check);
+  });
+}
+
+async function onboardingPrepareTourView(step, phase) {
+  if (step === 1) {
+    settingsState.group = "record";
+    if (!switchView("settings")) return false;
+    if (!settingsState.loaded) await loadSettings({});
+    applySettingsGroup();
+    return !!(await onboardingWaitForTarget('[data-tour="storage-card"]', 2200));
+  }
+  if (step === 2) {
+    if (!switchView("rooms")) return false;
+    if (phase === 1) {
+      const modal = $("#addRoomModal");
+      if (modal && modal.hidden) { openAddRoomModal({ fromTour: true }); ONBOARDING_TOUR.openedModal = true; }
+      return !!(await onboardingWaitForTarget("#addRoomModal .add-room-dialog", 1400));
+    }
+    if (ONBOARDING_TOUR.openedModal || ($("#addRoomModal") && !$("#addRoomModal").hidden)) { closeAddRoomModal(); ONBOARDING_TOUR.openedModal = false; }
+    return !!(await onboardingWaitForTarget("#btnOpenAddRoom", 1600));
+  }
+  if (step === 3) {
+    if (!switchView("home")) return false;
+    return !!(await onboardingWaitForTarget(phase === 0 ? '[data-tour="recording-panel"]' : '[data-tour="history-panel"]', 1800));
+  }
+  if (step === 4) {
+    if (!switchView("remote")) return false;
+    await loadRemoteHosts({ toastError: false, force: true }).catch(() => {});
+    if (state.remoteFeatureEnabled !== true) {
+      if (await onboardingWaitForTarget("#remoteOnboarding .remote-onboarding-risk", 1800)) return true;
+      return !!(await onboardingWaitForTarget("#remoteOnboarding .remote-onboarding-card", 1600));
+    }
+    return !!(await onboardingWaitForTarget("#remoteMain .remote-head-card", 1800));
+  }
+  return false;
+}
+
+function onboardingTourScrollTarget(target, tip) {
+  if (!target) return;
+  if (target.closest && target.closest(".modal-mask")) return;
+  const W = window.innerWidth, H = window.innerHeight;
+  const r = target.getBoundingClientRect();
+  const th = tip ? tip.getBoundingClientRect().height : 0;
+  if (W <= 760) {
+    const topMargin = 12;
+    const tooltipTop = H - (th || 280) - 12;
+    const bottomLimit = Math.max(topMargin + 120, tooltipTop - 14);
+    const available = bottomLimit - topMargin;
+    const desiredTop = r.height <= available ? topMargin + Math.max(0, (available - r.height) / 2) : topMargin;
+    const delta = r.top - desiredTop;
+    if (Math.abs(delta) > 1) window.scrollBy(0, delta);
+  } else {
+    const margin = 18;
+    if (r.top < margin || r.bottom > H - margin) {
+      const desiredTop = Math.max(margin, (H - Math.min(r.height, H - 2 * margin)) / 2);
+      window.scrollBy(0, r.top - desiredTop);
+    }
+  }
+}
+
+function onboardingTourPosition() {
+  if (!onboardingTourIsActive()) return;
+  const target = onboardingTourTarget();
+  const root = $("#onboardingRoot");
+  const tip = $("#tourTooltip");
+  if (!target || !root || root.hidden || !tip) return;
+  const W = window.innerWidth, H = window.innerHeight;
+  const r = target.getBoundingClientRect();
+  if (r.width < 1 || r.height < 1) return;
+  const pad = 8;
+  const l = Math.max(0, Math.round(r.left - pad));
+  const t = Math.max(0, Math.round(r.top - pad));
+  const rr = Math.min(W, Math.round(r.right + pad));
+  const bb = Math.min(H, Math.round(r.bottom + pad));
+  const sh = { top: $(".tour-shade-top", root), bottom: $(".tour-shade-bottom", root), left: $(".tour-shade-left", root), right: $(".tour-shade-right", root) };
+  if (sh.top) { sh.top.style.cssText = "left:0;top:0;width:" + W + "px;height:" + t + "px"; }
+  if (sh.bottom) { sh.bottom.style.cssText = "left:0;top:" + bb + "px;width:" + W + "px;height:" + Math.max(0, H - bb) + "px"; }
+  if (sh.left) { sh.left.style.cssText = "left:0;top:" + t + "px;width:" + l + "px;height:" + Math.max(0, bb - t) + "px"; }
+  if (sh.right) { sh.right.style.cssText = "left:" + rr + "px;top:" + t + "px;width:" + Math.max(0, W - rr) + "px;height:" + Math.max(0, bb - t) + "px"; }
+  const ring = $("#tourHighlight");
+  if (ring) {
+    ring.style.left = l + "px"; ring.style.top = t + "px"; ring.style.width = Math.max(0, rr - l) + "px"; ring.style.height = Math.max(0, bb - t) + "px";
+    ring.style.borderRadius = (target.closest(".add-room-dialog") ? 17 : target.classList.contains("settings-storage-box") ? 15 : 13) + "px";
+  }
+  if (W <= 760) {
+    tip.style.left = "12px"; tip.style.right = "12px"; tip.style.width = "auto"; tip.style.top = "auto";
+    tip.style.bottom = "calc(12px + env(safe-area-inset-bottom))";
+    tip.dataset.placement = "sheet";
+    return;
+  }
+  const tw = tip.offsetWidth, th = tip.offsetHeight, gap = 14, margin = 12;
+  const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+  const candidates = {
+    right: () => ({ left: r.right + gap, top: clamp(r.top + 8, margin, H - th - margin), fits: r.right + gap + tw <= W - margin }),
+    left: () => ({ left: r.left - gap - tw, top: clamp(r.top + 8, margin, H - th - margin), fits: r.left - gap - tw >= margin }),
+    bottom: () => ({ left: clamp(r.left + Math.min(36, Math.max(0, r.width - tw) / 2), margin, W - tw - margin), top: r.bottom + gap, fits: r.bottom + gap + th <= H - margin }),
+    top: () => ({ left: clamp(r.left + Math.min(36, Math.max(0, r.width - tw) / 2), margin, W - tw - margin), top: r.top - gap - th, fits: r.top - gap - th >= margin }),
+  };
+  const pref = tip.dataset.placementPref || "bottom";
+  const order = pref === "right" ? ["right", "left", "bottom", "top"] : pref === "left" ? ["left", "right", "bottom", "top"] : ["bottom", "top", "right", "left"];
+  let chosen = null, chosenKey = "";
+  for (const key of order) { const c = candidates[key](); if (c.fits) { chosen = c; chosenKey = key; break; } }
+  if (!chosen) { chosen = candidates.bottom(); chosenKey = "bottom"; chosen.left = clamp(chosen.left, margin, Math.max(margin, W - tw - margin)); chosen.top = clamp(chosen.top, margin, Math.max(margin, H - th - margin)); }
+  tip.style.left = Math.round(chosen.left) + "px"; tip.style.right = "auto"; tip.style.top = Math.round(chosen.top) + "px"; tip.style.bottom = "auto"; tip.style.width = "";
+  tip.dataset.placement = chosenKey;
+}
+
+function renderOnboardingTour(opts) {
+  opts = opts || {};
+  const root = $("#onboardingRoot");
+  if (!root) return;
+  if (!onboardingTourIsActive()) {
+    root.hidden = true; root.innerHTML = ""; root.className = "onboarding-root";
+    return;
+  }
+  const target = onboardingTourTarget();
+  if (!target) {
+    root.hidden = true;
+    setTimeout(() => { if (onboardingTourIsActive()) renderOnboardingTour({ scroll: true }); }, 220);
+    return;
+  }
+  const d = onboardingTourTooltipData(ONBOARDING_TOUR.step, ONBOARDING_TOUR.phase);
+  root.className = "onboarding-root tour-root" + (d.interactive ? " tour-interactive" : "");
+  root.innerHTML =
+    '<div class="tour-shade tour-shade-top"></div><div class="tour-shade tour-shade-bottom"></div><div class="tour-shade tour-shade-left"></div><div class="tour-shade tour-shade-right"></div>' +
+    '<div class="tour-highlight" id="tourHighlight" aria-hidden="true"></div>' +
+    '<div class="tour-tooltip" id="tourTooltip" role="dialog" aria-labelledby="tourTitle" tabindex="-1" data-placement-pref="' + esc(d.placement) + '">' +
+      '<div class="tour-tip-head"><span class="tour-brand"><img src="static/app-icon.png" alt="" width="20" height="20"><span>直播录传 · 新手引导</span></span><span class="tour-step-badge">' + esc(d.eyebrow) + '</span></div>' +
+      '<div class="tour-tip-scroll"><h2 id="tourTitle">' + esc(d.title) + '</h2><div class="tour-tip-body">' + d.body + '</div>' + (d.note ? '<div class="tour-lock-note">' + esc(d.note) + '</div>' : "") + '</div>' +
+      '<div class="tour-tip-actions">' + d.actions + '</div>' +
+    '</div>';
+  root.hidden = false;
+  const tip = $("#tourTooltip");
+  if (opts.scroll) onboardingTourScrollTarget(target, tip);
+  onboardingTourPosition();
+  try { if (tip) tip.focus({ preventScroll: true }); } catch (e) {}
+}
+
+async function onboardingSetTour(step, phase, opts) {
+  if (!onboardingTourIsActive()) return;
+  const seq = ++ONBOARDING_TOUR.seq;
+  if (!(opts && opts.keepModal) && ONBOARDING_TOUR.phase === 1 && ONBOARDING_TOUR.step === 2 && (step !== 2 || phase !== 1)) {
+    if ($("#addRoomModal") && !$("#addRoomModal").hidden) closeAddRoomModal();
+    ONBOARDING_TOUR.openedModal = false;
+  }
+  ONBOARDING_TOUR.step = Math.max(1, Math.min(4, Number(step) || 1));
+  ONBOARDING_TOUR.phase = Number(phase) || 0;
+  const root = $("#onboardingRoot");
+  if (root) { root.hidden = true; root.innerHTML = ""; }
+  const ok = await onboardingPrepareTourView(ONBOARDING_TOUR.step, ONBOARDING_TOUR.phase);
+  if (seq !== ONBOARDING_TOUR.seq || !onboardingTourIsActive()) return;
+  if (!ok) state.onboardingError = "未能定位到实际页面中的引导目标，请稍后重试或刷新页面。";
+  renderOnboardingTour({ scroll: true });
+}
+
+function closeOnboardingGuide(view) {
+  if (view) state.onboarding = view;
+  state.onboardingError = "";
+  state.onboardingNotice = "";
+  ONBOARDING_TOUR.active = false;
+  ONBOARDING_TOUR.seq += 1;
+  ONBOARDING_TOUR.openedModal = false;
+  try { if ($("#addRoomModal") && !$("#addRoomModal").hidden) closeAddRoomModal(); } catch (e) {}
+  const root = $("#onboardingRoot");
+  if (root) { root.hidden = true; root.innerHTML = ""; root.className = "onboarding-root"; }
+  document.body.classList.remove("onboarding-open");
+}
+
+async function onboardingRetryStorage() {
+  if (state.onboardingDirBusy) return;
+  state.onboardingError = "";
+  state.onboardingNotice = "";
+  state.storageError = "";
+  state.onboardingDirBusy = true;
+  renderOnboardingTour();
+  const ok = await loadStorage({});
+  if (!ok) state.onboardingError = "读取录像目录状态失败：" + (state.storageError || "未知错误");
+  state.onboardingDirBusy = false;
+  renderOnboardingTour({ scroll: true });
+}
+
+async function onboardingConfirmCurrentDirectory() {
+  if (state.onboardingDirBusy || state.storageBusy) return;
+  state.onboardingDirBusy = true;
+  state.onboardingError = "";
+  state.onboardingNotice = "";
+  renderOnboardingTour();
+  try {
+    const d = await api("POST", "api/onboarding/directory/confirm", {});
+    state.onboarding = d.onboarding;
+    await loadStorage({}).catch(() => {});
+  } catch (e) {
+    state.onboardingError = "确认录像目录失败：" + ((e && e.message) || String(e));
+  } finally {
+    state.onboardingDirBusy = false;
+    if (onboardingTourIsActive()) renderOnboardingTour({ scroll: true });
+  }
+}
+
+async function onboardingAfterDirectoryChanged() {
+  if (!(onboardingTourIsActive() && Number(state.onboarding && state.onboarding.current_step) === 1)) return;
+  try {
+    const d = await api("POST", "api/onboarding/directory/confirm", {});
+    state.onboarding = d.onboarding;
+    state.onboardingError = "";
+    state.onboardingNotice = "";
+    await loadHealth().catch(() => {});
+  } catch (e) {
+    state.onboardingError = "目录已更新，但新手引导确认失败：" + ((e && e.message) || String(e));
+  }
+  // 实际设置函数的 finally 还会更新卡片忙碌状态，下一帧再定位气泡。
+  setTimeout(() => { if (onboardingTourIsActive()) renderOnboardingTour(); }, 0);
+}
+
+async function onboardingTourNext() {
+  if (!onboardingTourIsActive() || state.onboardingBusy || state.onboardingDirBusy || state.storageBusy) return;
+  const step = ONBOARDING_TOUR.step, phase = ONBOARDING_TOUR.phase;
+  if (step === 1) {
+    if (!(state.onboarding && state.onboarding.directory_confirmed)) return;
+    await onboardingTourGoTo(2, 0); return;
+  }
+  if (step === 2 && phase === 0) { await onboardingSetTour(2, 1); return; }
+  if (step === 2 && phase === 1) { await onboardingTourGoTo(3, 0); return; }
+  if (step === 3 && phase === 0) { await onboardingSetTour(3, 1); return; }
+  if (step === 3 && phase === 1) { await onboardingTourGoTo(4, 0); }
+}
+
+async function onboardingTourBack() {
+  if (!onboardingTourIsActive() || state.onboardingBusy || state.onboardingDirBusy) return;
+  const step = ONBOARDING_TOUR.step, phase = ONBOARDING_TOUR.phase;
+  if (step === 2 && phase === 1) { await onboardingSetTour(2, 0); return; }
+  if (step === 2) { await onboardingTourGoTo(1, 0); return; }
+  if (step === 3 && phase === 1) { await onboardingSetTour(3, 0); return; }
+  if (step === 3) { await onboardingTourGoTo(2, 0); return; }
+  if (step === 4) { await onboardingTourGoTo(3, 1); }
+}
+
+async function onboardingTourGoTo(target, phase) {
+  if (state.onboardingBusy || state.onboardingDirBusy) return;
+  state.onboardingBusy = true;
+  state.onboardingError = "";
+  state.onboardingNotice = "";
+  renderOnboardingTour();
+  try {
+    const d = await api("POST", "api/onboarding/step", { to: target });
+    state.onboarding = d.onboarding;
+    state.onboardingBusy = false;
+    await onboardingSetTour(target, phase);
+  } catch (e) {
+    state.onboardingBusy = false;
+    state.onboardingError = (e && e.message) || "切换引导步骤失败";
+    if (onboardingTourIsActive()) renderOnboardingTour();
+  }
+}
+
+async function onboardingSkip() {
+  const ob = state.onboarding;
+  if (!ob || state.onboardingBusy || state.onboardingDirBusy || Number(ob.current_step) <= 1) return;
+  state.onboardingBusy = true;
+  state.onboardingError = "";
+  state.onboardingNotice = "";
+  renderOnboardingTour();
+  try {
+    const d = await api("POST", "api/onboarding/skip", {});
+    state.onboardingBusy = false;
+    closeOnboardingGuide(d.onboarding);
+  } catch (e) {
+    state.onboardingBusy = false;
+    state.onboardingError = (e && e.message) || "跳过引导失败";
+    if (onboardingTourIsActive()) renderOnboardingTour();
+  }
+}
+
+async function onboardingComplete() {
+  if (!state.onboarding || state.onboardingBusy || state.onboardingDirBusy) return;
+  state.onboardingBusy = true;
+  state.onboardingError = "";
+  state.onboardingNotice = "";
+  renderOnboardingTour();
+  try {
+    const d = await api("POST", "api/onboarding/complete", {});
+    state.onboardingBusy = false;
+    closeOnboardingGuide(d.onboarding);
+  } catch (e) {
+    state.onboardingBusy = false;
+    state.onboardingError = (e && e.message) || "完成引导失败";
+    if (onboardingTourIsActive()) renderOnboardingTour();
+  }
+}
+
+async function initOnboardingGuide(attempt) {
+  try {
+    const d = await api("GET", "api/onboarding");
+    state.onboarding = d.onboarding || null;
+    if (!state.onboarding || state.onboarding.status !== "pending") return;
+    await loadStorage({});
+    ONBOARDING_TOUR.active = true;
+    await onboardingSetTour(Number(state.onboarding.current_step) || 1, 0);
+  } catch (e) {
+    const n = Number(attempt) || 0;
+    if (n < 6) setTimeout(() => { initOnboardingGuide(n + 1); }, 1500);
+  }
+}
+
+async function restartOnboardingFromAbout() {
+  if (!confirm("重新查看新手引导？\n\n只会重新开始引导进度，不会修改录像目录、直播间、通知或远程主机设置。第一步仍需确认录像保存目录。")) return;
+  try {
+    const d = await api("POST", "api/onboarding/restart", {});
+    state.onboarding = d.onboarding;
+    state.onboardingError = "";
+    state.onboardingNotice = "";
+    await loadStorage({});
+    ONBOARDING_TOUR.active = true;
+    await onboardingSetTour(1, 0);
+  } catch (e) {
+    toast("无法重新查看新手引导：" + ((e && e.message) || String(e)), true);
+  }
+}
+
+/* 旧名称保留为统一渲染入口，供真实目录操作后的状态更新调用。 */
+function renderOnboarding() {
+  if (onboardingTourIsActive()) renderOnboardingTour();
 }
 
 async function loadSettings(opts) {
@@ -2376,6 +3374,7 @@ function onSettingsInput(e) {
       }
     }
     updateSettingsDirty();
+    if (String(t.dataset.value || "").startsWith("log_")) updateLogPolicyUI();
   } else if (t.dataset.secret !== undefined) {
     updateSettingsDirty();
   } else if (t.dataset.proxyPlatform !== undefined) {
@@ -2514,7 +3513,11 @@ async function saveSettings() {
     state.proxyTestError = "";
     state.translateTestResult = null;
     state.translateTestError = "";
-    toast("设置已保存并即时生效");
+    const originalValues = (settingsState.data && settingsState.data.values) || {};
+    const changedValueCount = Object.keys(payload.values || {}).filter(k => JSON.stringify(payload.values[k]) !== JSON.stringify(originalValues[k])).length;
+    const changedCount = changedValueCount + Object.keys(payload.secrets || {}).length + (payload.clear || []).length;
+    toast("设置已保存并即时生效" + (changedCount > 0 ? "（本次更新 " + changedCount + " 项设置）" : ""), false,
+      { title: "设置已保存", source: "设置", key: "settings-save", kind: "settings.saved" });
   } catch (e) {
     const msg = (e && e.message) ? e.message : "保存失败";
     showSettingsError("保存失败：" + msg);
@@ -2743,6 +3746,16 @@ function openPlayer(entry, root) {
   if (!entry || typeof entry.path !== "string" || !entry.path) return;
   const modal = $("#playerModal"), video = $("#playerVideo"), warn = $("#playerWarn");
   if (!modal || !video) return;
+  const dialog = modal.querySelector(".modal");
+  if (dialog && !modal._lrFloatReady) {
+    const dirs = ["n", "e", "s", "w", "ne", "nw", "se", "sw"];
+    dialog.insertAdjacentHTML("beforeend", dirs.map(d => '<div class="lr-win-resize ' + d + '" data-dir="' + d + '" aria-hidden="true"></div>').join(""));
+    initFloatingWindow(dialog, {
+      storageKey: "lr-video-window-v1", minWidth: 480, minHeight: 340, defaultWidth: 1120, defaultHeight: 760,
+      headSelector: ".modal-head", maxBtnSelector: "#playerMax", resetBtnSelector: "#playerReset",
+    });
+    modal._lrFloatReady = true;
+  }
   const name = String(entry.name || entry.path.split("/").pop() || "视频");
   const playRoot = root !== undefined && root !== null ? String(root) : (state.filesRoot || "");
   state.playerRoot = playRoot;
@@ -2803,6 +3816,7 @@ function closePlayer() {
 /* ------------------------------ 日志（独立模块 logs.js） ------------------------------ */
 
 const logPage = createLogPage({ state, $, $$, esc, api, toast, fmtDur, setHtml, roomName });
+const selfCheckUi = createSelfCheckUi({ $, esc, api, toast, fmtTime, fmtSize, openLrModal, hostById });
 const ensureLogPanes = (...args) => logPage.ensureLogPanes(...args);
 const syncLogSelect = (...args) => logPage.syncLogSelect(...args);
 const loadLogs = (...args) => logPage.loadLogs(...args);
@@ -2837,7 +3851,9 @@ async function engineAction(action) {
   updateEngineButton(eng);
   try {
     const r = await api("POST", "api/engine", { action: action }, { timeoutMs: 130000 });
-    toast((r && r.message) ? String(r.message) : (action === "start" ? "录制引擎已启动" : action === "stop" ? "录制引擎已停止" : "录制引擎已重启"));
+    const engineTitle = action === "start" ? "录制引擎已启动" : action === "stop" ? "录制引擎已停止" : "录制引擎已重启";
+    const engineText = (r && r.message) ? String(r.message) : (action === "start" ? "录制值守已启动，正在重新检测直播间" : action === "stop" ? "录制值守已停止，自动检测与自动录制已停止" : "录制值守已重启，正在重新检测直播间");
+    toast(engineText, false, { title: engineTitle, source: "录制引擎", key: "engine:" + action + ":" + Date.now(), timeout: 4500, kind: "recorder.engine_action" });
   } catch (e) {
     toast(e && e.message ? e.message : "引擎操作失败", true);
   } finally {
@@ -2859,6 +3875,14 @@ $("#historyList").addEventListener("click", onHistoryClick);
 
 /* 直播间：添加栏 */
 $("#btnAddRoom").addEventListener("click", addRooms);
+const btnOpenAddRoom = $("#btnOpenAddRoom");
+if (btnOpenAddRoom) btnOpenAddRoom.addEventListener("click", openAddRoomModal);
+const btnCloseAddRoom = $("#btnCloseAddRoom");
+if (btnCloseAddRoom) btnCloseAddRoom.addEventListener("click", closeAddRoomModal);
+const btnDoneAddRoom = $("#btnDoneAddRoom");
+if (btnDoneAddRoom) btnDoneAddRoom.addEventListener("click", closeAddRoomModal);
+const addRoomModal = $("#addRoomModal");
+if (addRoomModal) addRoomModal.addEventListener("click", e => { if (e.target === addRoomModal) closeAddRoomModal(); });
 $("#newUrl").addEventListener("keydown", e => {
   if (e.key === "Enter" && !e.shiftKey && !e.altKey && !e.isComposing) { e.preventDefault(); addRooms(); }
 });
@@ -2930,9 +3954,11 @@ $("#settingsForm").addEventListener("click", e => {
   }
   const retry = t.closest("[data-settings-retry]");
   if (retry) { loadSettings({ toastError: true }); return; }
+  if (t.closest("[data-refresh-app-log]")) { loadAppLogStats(); return; }
   if (t.closest("[data-pick-recording-dir]")) { pickRecordingDirectory(); return; }
   if (t.closest("[data-reset-recording-dir]")) { resetRecordingDirectory(); return; }
   if (t.closest("[data-refresh-storage]")) { loadStorage({ toastError: true }); return; }
+  if (t.closest("[data-restart-onboarding]")) { restartOnboardingFromAbout(); return; }
   if (t.closest("[data-test-proxy]")) { testProxy(); return; }
   if (t.closest("[data-clear-covers]")) { clearCoverCache(); return; }
   if (t.closest("[data-test-translate]")) { testTranslate(); return; }
@@ -3003,6 +4029,8 @@ document.addEventListener("keydown", e => {
   if (e.key === "Escape") {
     const modal = $("#playerModal");
     if (modal && !modal.hidden) closePlayer();
+    const addRoom = $("#addRoomModal");
+    if (addRoom && !addRoom.hidden) closeAddRoomModal();
   }
   if (e.key === "Tab") {
     const modal = $("#lrModalRoot .lr-modal");
@@ -3038,12 +4066,12 @@ window.addEventListener("beforeunload", e => {
   }
 });
 document.addEventListener("visibilitychange", () => {
+  if (state.view === "logs") { logPage.onVisibilityChange(); return; }
   if (document.hidden) return;
   if (state.view === "home" || state.view === "rooms") {
     loadHealth().catch(() => {});
     if (state.view === "rooms") loadRooms().catch(() => {});
   } else if (state.view === "remote") loadRemoteHosts().catch(() => {});
-  else if (state.view === "logs") loadLogs({ toastError: false });
 });
 
 /* ------------------------------ 远程主机管理 ------------------------------ */
@@ -3069,21 +4097,18 @@ function dismissRemoteWarning(btn) {
 function notifyRemoteStatusToasts() {
   const cards = document.querySelectorAll("#remoteHostGrid .remote-host-card[data-version-warning]");
   cards.forEach(card => {
-    const id = card.getAttribute("data-host-id") || "";
-    const host = hostById(id) || {};
-    const name = host.name || "远程主机";
-    const versionText = (card.getAttribute("data-version-warning") || "").replace(/<[^>]*>/g, "").trim();
-    const versionKey = card.getAttribute("data-version-key") || "";
-    if (versionText && versionKey && !state.seenRemoteToasts[versionKey]) {
-      state.seenRemoteToasts[versionKey] = true;
-      toast(name + "：" + versionText);
-    }
     const upState = card.getAttribute("data-upgrade-state") || "";
     const upKey = card.getAttribute("data-upgrade-key") || "";
     const upMsg = card.getAttribute("data-upgrade-message") || "";
-    if ((upState === "success" || upState === "failed") && upKey && !state.seenRemoteToasts["toast:" + upKey]) {
+    // 版本提示与更新失败由通知模块统一管理；这里只保留更新成功的一次性低优先级反馈。
+    if (upState === "success" && upKey && !state.seenRemoteToasts["toast:" + upKey]) {
       state.seenRemoteToasts["toast:" + upKey] = true;
-      toast((upState === "failed" ? "组件更新失败：" : "组件更新完成：") + upMsg, upState === "failed");
+      const hostId = card.getAttribute("data-host-id") || "";
+      const h = hostById(hostId);
+      const hostName = (h && h.name) || hostId || "远程主机";
+      const detail = upMsg.trim();
+      toast(detail ? "远程主机「" + hostName + "」组件更新完成：" + detail : "远程主机「" + hostName + "」组件已更新完成", false,
+        { title: "远程主机组件已更新 · " + hostName, source: "远程主机", key: "components-updated:" + upKey, timeout: 5000, kind: "components.updated" });
     }
   });
 }
@@ -3249,7 +4274,7 @@ function openLocalHysteriaResetModal() {
   });
 }
 
-function renderRemoteHosts() {
+function renderRemoteHosts(force) {
   const box = $("#remoteHostGrid");
   if (!box) return;
   const onboarding = $("#remoteOnboarding");
@@ -3267,7 +4292,7 @@ function renderRemoteHosts() {
   const list = state.remoteHosts || [];
   const t = state.remoteTotals || {};
   const totals = $("#remoteTotals");
-  if (totals && (totals.contains(document.activeElement) || box.contains(document.activeElement))) {
+  if (!force && totals && (totals.contains(document.activeElement) || box.contains(document.activeElement))) {
     state.remotePending = true;
     return;
   }
@@ -3311,7 +4336,8 @@ function renderRemoteHosts() {
 
 async function loadRemoteHosts(opts) {
   if (state.loading.remote) {
-    if (opts && (opts.manual || opts.toastError)) state.refreshPending.remote = true;
+    if (opts && (opts.manual || opts.toastError || opts.force)) state.refreshPending.remote = true;
+    if (opts && opts.force) state.refreshPending.remoteForce = true;
     return;
   }
   state.loading.remote = true;
@@ -3327,7 +4353,7 @@ async function loadRemoteHosts(opts) {
     state.remoteDefaults = data.defaults || state.remoteDefaults;
     state.remoteError = "";
     state.remoteLoaded = true;
-  renderRemoteHosts();
+   renderRemoteHosts(!!(opts && opts.force));
   if (opts && opts.manual) toast("远程主机状态已刷新");
   } catch (e) {
     const raw = (e && e.message) ? e.message : "加载远程主机失败";
@@ -3342,8 +4368,10 @@ async function loadRemoteHosts(opts) {
   } finally {
     state.loading.remote = false;
     if (state.refreshPending.remote) {
+      const force = state.refreshPending.remoteForce === true;
       state.refreshPending.remote = false;
-      setTimeout(() => { loadRemoteHosts({ toastError: false }); }, 0);
+      state.refreshPending.remoteForce = false;
+      setTimeout(() => { loadRemoteHosts({ toastError: false, force: force }); }, 0);
     }
   }
 }
@@ -3473,38 +4501,178 @@ function openHostEditor(host) {
   });
 }
 
-async function showHostLogs(id) {
-  const host = hostById(id);
-  openLrModal("远程日志 · " + ((host && host.name) || id),
-    '<div class="toolbar" style="margin-bottom:8px"><select id="remoteLogSource" title="日志来源" aria-label="日志来源" style="width:auto;min-width:180px">' +
-      '<option value="all">全部来源</option><option value="agent">Agent 日志</option><option value="hysteria">Hysteria 服务端</option>' +
-      '<option value="task">FFmpeg 任务日志</option><option value="net">网络/防火墙规则</option><option value="audit">销毁审计日志</option>' +
-      '<option value="local_hysteria">本机 Hysteria 客户端</option><option value="local_scheduler">本机远程调度</option></select>' +
-      '<input id="remoteLogTaskId" type="text" placeholder="任务 ID（可选，FFmpeg 任务日志）" style="flex:1;min-width:200px" maxlength="80"></div>' +
-      '<div id="remoteLogBox" class="remote-logbox">加载中…</div>',
-    '<button class="btn sm ghost" type="button" data-lr-modal-close="1">关闭</button><button class="btn sm" type="button" id="btnRemoteLogRefresh">刷新日志</button>', true);
-  const load = async () => {
-    const box = $("#remoteLogBox");
-    if (!box) return;
-    const source = $("#remoteLogSource") ? $("#remoteLogSource").value : "all";
-    const taskId = $("#remoteLogTaskId") ? $("#remoteLogTaskId").value.trim() : "";
-    box.textContent = "加载中…";
-    try {
-      let path = "api/remote-hosts/" + encodeURIComponent(id) + "/logs?lines=500&source=" + encodeURIComponent(source);
-      if (taskId) path += "&task_id=" + encodeURIComponent(taskId);
-      const res = await api("GET", path, undefined, { timeoutMs: 20000 });
-      const lines = Array.isArray(res.lines) ? res.lines : [];
-      box.textContent = lines.length ? lines.join("\n") : "暂无该来源日志；若主机离线，请查看本机 Hysteria 客户端/本机远程调度日志。";
-      box.scrollTop = box.scrollHeight;
-    } catch (e) {
-      box.textContent = "读取日志失败：" + ((e && e.message) || "未知错误");
-    }
+function initFloatingWindow(modal, opts) {
+  if (!modal) return;
+  opts = opts || {};
+  const KEY = opts.storageKey || "lr-floating-window-v1";
+  const MARGIN = 8;
+  const MIN_WIDTH = opts.minWidth || 520;
+  const MIN_HEIGHT = opts.minHeight || 380;
+  const DEFAULT_WIDTH = opts.defaultWidth || 1180;
+  const DEFAULT_HEIGHT = opts.defaultHeight || 820;
+  const HEAD_SELECTOR = opts.headSelector || ".lr-modal-head";
+  const vw = () => Math.max(320, document.documentElement.clientWidth || window.innerWidth || 320);
+  const vh = () => Math.max(300, document.documentElement.clientHeight || window.innerHeight || 300);
+  const minW = () => Math.min(MIN_WIDTH, vw() - MARGIN * 2);
+  const minH = () => Math.min(MIN_HEIGHT, vh() - MARGIN * 2);
+  modal.classList.add("floating", "lr-float");
+  modal.style.transform = "none";
+  let cur = { x: 0, y: 0, w: 0, h: 0 };
+  let maximized = false;
+  const clamp = b => {
+    const w = Math.min(Math.max(Number(b.w) || 920, minW()), Math.max(minW(), vw() - MARGIN * 2));
+    const h = Math.min(Math.max(Number(b.h) || 640, minH()), Math.max(minH(), vh() - MARGIN * 2));
+    const maxX = Math.max(MARGIN, vw() - w - MARGIN);
+    const maxY = Math.max(MARGIN, vh() - h - MARGIN);
+    const x = Math.min(Math.max(Number(b.x) || MARGIN, MARGIN), maxX);
+    const y = Math.min(Math.max(Number(b.y) || MARGIN, MARGIN), maxY);
+    return { x: Math.round(x), y: Math.round(y), w: Math.round(w), h: Math.round(h) };
   };
-  const rb = $("#btnRemoteLogRefresh");
-  if (rb) rb.addEventListener("click", load);
-  const sel = $("#remoteLogSource");
-  if (sel) sel.addEventListener("change", load);
-  load();
+  const defaults = () => {
+    const w = Math.max(minW(), Math.min(DEFAULT_WIDTH, vw() - 32));
+    const h = Math.max(minH(), Math.min(DEFAULT_HEIGHT, vh() - 32));
+    return clamp({ w: w, h: h, x: (vw() - w) / 2, y: (vh() - h) / 2 });
+  };
+  const apply = b => { cur = clamp(b); modal.style.left = cur.x + "px"; modal.style.top = cur.y + "px"; modal.style.width = cur.w + "px"; modal.style.height = cur.h + "px"; };
+  const save = () => { try { localStorage.setItem(KEY, JSON.stringify(cur)); } catch (e) {} };
+  let restored = null;
+  try { restored = JSON.parse(localStorage.getItem(KEY) || "null"); } catch (e) {}
+  apply(restored && Number.isFinite(Number(restored.w)) ? restored : defaults());
+
+  const head = modal.querySelector(HEAD_SELECTOR);
+  const maxBtn = opts.maxBtnSelector ? $(opts.maxBtnSelector) : null;
+  const syncMax = () => { modal.classList.toggle("maximized", maximized); if (maxBtn) { maxBtn.textContent = maximized ? "还原" : "最大化"; maxBtn.setAttribute("aria-pressed", maximized ? "true" : "false"); } };
+  const toggleMax = () => { maximized = !maximized; syncMax(); if (!maximized) apply(cur); };
+  if (maxBtn) maxBtn.addEventListener("click", toggleMax);
+  if (head) head.addEventListener("dblclick", e => { if (!e.target.closest("button,a,input,select")) toggleMax(); });
+  const resetBtn = opts.resetBtnSelector ? $(opts.resetBtnSelector) : null;
+  if (resetBtn) resetBtn.addEventListener("click", () => { maximized = false; syncMax(); try { localStorage.removeItem(KEY); } catch (e) {} apply(defaults()); });
+
+  const begin = (mode, e) => {
+    if (maximized || (e.button !== undefined && e.button !== 0)) return;
+    if (mode === "drag" && e.target.closest("button,a,input,select,textarea")) return;
+    const target = mode === "drag" ? head : e.currentTarget;
+    if (!target) return;
+    e.preventDefault();
+    const start = { x: cur.x, y: cur.y, w: cur.w, h: cur.h, px: e.clientX, py: e.clientY };
+    try { target.setPointerCapture(e.pointerId); } catch (_) {}
+    document.body.classList.add("lr-window-interacting");
+    const move = ev => {
+      const dx = ev.clientX - start.px, dy = ev.clientY - start.py;
+      if (mode === "drag") { apply({ x: start.x + dx, y: start.y + dy, w: start.w, h: start.h }); return; }
+      let w = start.w, h = start.h, x = start.x, y = start.y;
+      if (mode.includes("e")) w = start.w + dx;
+      if (mode.includes("s")) h = start.h + dy;
+      if (mode.includes("w")) w = start.w - dx;
+      if (mode.includes("n")) h = start.h - dy;
+      w = Math.min(Math.max(w, minW()), vw() - MARGIN * 2);
+      h = Math.min(Math.max(h, minH()), vh() - MARGIN * 2);
+      if (mode.includes("w")) x = start.x + start.w - w;
+      if (mode.includes("n")) y = start.y + start.h - h;
+      apply({ x: x, y: y, w: w, h: h });
+    };
+    const end = ev => {
+      try { target.releasePointerCapture(ev.pointerId); } catch (_) {}
+      target.removeEventListener("pointermove", move);
+      target.removeEventListener("pointerup", end);
+      target.removeEventListener("pointercancel", end);
+      document.body.classList.remove("lr-window-interacting");
+      save();
+    };
+    target.addEventListener("pointermove", move);
+    target.addEventListener("pointerup", end);
+    target.addEventListener("pointercancel", end);
+  };
+  if (head) head.addEventListener("pointerdown", e => begin("drag", e));
+  modal.querySelectorAll(".lr-win-resize").forEach(handle => {
+    handle.addEventListener("pointerdown", e => { e.stopPropagation(); begin(handle.dataset.dir || "se", e); });
+    handle.addEventListener("dblclick", e => e.stopPropagation());
+  });
+  const onResize = () => { if (!modal.isConnected) { window.removeEventListener("resize", onResize); return; } if (!maximized) apply(cur); };
+  window.addEventListener("resize", onResize);
+}
+
+function showAgentPanel(id) {
+  const host = hostById(id);
+  const title = "Agent 控制台 · " + ((host && host.name) || id);
+  const src = "api/remote-hosts/" + encodeURIComponent(id) + "/agent-ui/asset/index.html";
+  openLrModal(title,
+    '<iframe id="agentPanelFrame" title="Agent 扩展面板" sandbox="allow-scripts allow-modals" src="' + esc(src) + '" referrerpolicy="no-referrer"></iframe>',
+    '<span class="lr-win-tip">拖动标题栏移动 · 拖边缘或右下角调整大小 · 双击标题栏最大化/还原</span>' +
+    '<button class="btn sm ghost" type="button" id="btnAgentPanelReset">重置窗口</button><button class="btn sm ghost" type="button" id="btnAgentPanelMax" aria-pressed="false">最大化</button><button class="btn sm" type="button" id="btnAgentPanelReload">重新加载</button><button class="btn sm ghost" type="button" data-lr-modal-close="1">关闭</button>', true);
+  const modal = $("#lrModalRoot .lr-modal");
+  if (modal) {
+    const dirs = ["n", "e", "s", "w", "ne", "nw", "se", "sw"];
+    modal.insertAdjacentHTML("beforeend", dirs.map(d => '<div class="lr-win-resize ' + d + '" data-dir="' + d + '" aria-hidden="true"></div>').join(""));
+    initFloatingWindow(modal, {
+      storageKey: "lr-agent-panel-window-v2", minWidth: 520, minHeight: 380, defaultWidth: 1180, defaultHeight: 820,
+      headSelector: ".lr-modal-head", maxBtnSelector: "#btnAgentPanelMax", resetBtnSelector: "#btnAgentPanelReset",
+    });
+  }
+  const frame = $("#agentPanelFrame");
+  const panelPrefsKey = "lr-agent-panel-prefs:" + id;
+  const panelPrefKeys = ["lr-agent-panel:log-refresh-ms", "lr-agent-panel:log-wrap", "lr-agent-panel:log-source"];
+  const readPanelPrefs = () => {
+    try {
+      const v = JSON.parse(localStorage.getItem(panelPrefsKey) || "{}");
+      return v && typeof v === "object" && !Array.isArray(v) ? v : {};
+    } catch (_) { return {}; }
+  };
+  // Opaque-origin sandbox bridge: the Agent panel never shares App DOM/cookies/token.
+  // Only the generic, namespaced Agent UI API and three bounded display preferences are brokered.
+  const bridge = async (e) => {
+    const d = e && e.data;
+    if (!frame || !frame.isConnected || e.source !== frame.contentWindow || !d || d.source !== "liverecsync-agent-panel") return;
+    if (d.type === "agent-pref-get") {
+      try { frame.contentWindow.postMessage({ source: "liverecsync-host", type: "agent-prefs", ok: true, prefs: readPanelPrefs() }, "*"); } catch (_) {}
+      return;
+    }
+    if (d.type === "agent-pref-set") {
+      const key = String(d.key || ""), value = String(d.value == null ? "" : d.value);
+      if (panelPrefKeys.includes(key) && value.length <= 256) {
+        const prefs = readPanelPrefs();
+        prefs[key] = value;
+        try { localStorage.setItem(panelPrefsKey, JSON.stringify(prefs)); } catch (_) {}
+      }
+      return;
+    }
+    if (d.type !== "agent-api") return;
+    const reply = (payload) => { try { frame.contentWindow.postMessage(Object.assign({ source: "liverecsync-host", type: "agent-api-result", id: d.id }, payload), "*"); } catch (_) {} };
+    try {
+      const rawPath = String(d.path || "");
+      const method = String(d.method || "GET").toUpperCase();
+      const base = "api/remote-hosts/" + encodeURIComponent(id) + "/agent-ui/";
+      let target;
+      if (rawPath === "manifest") {
+        if (method !== "GET") throw new Error("不支持的方法");
+        target = base + "manifest";
+      } else {
+        const [pathOnly, query] = rawPath.split("?", 2);
+        const allowed = ["tasks", "tasks/events", "tasks/detail", "tasks/app-events", "logs/sources", "logs", "files", "settings", "logs/clear", "logs/save"];
+        const allowedMethod = (method === "GET" && pathOnly !== "logs/clear")
+          || (method === "PUT" && pathOnly === "settings")
+          || (method === "POST" && (pathOnly === "logs/clear" || pathOnly === "logs/save"));
+        if (!allowed.includes(pathOnly) || !allowedMethod) throw new Error("面板接口不在允许范围");
+        if (pathOnly === "tasks/app-events") target = "api/remote-hosts/" + encodeURIComponent(id) + "/task-journal" + (query ? "?" + query : "");
+        else if (pathOnly === "logs/save") target = "api/remote-hosts/" + encodeURIComponent(id) + "/save-logs";
+        else target = base + "api/" + pathOnly + (query ? "?" + query : "");
+      }
+      let body;
+      if (method === "PUT" || method === "POST") { try { body = JSON.parse(String(d.body || "{}")); } catch (_) { throw new Error("请求数据不是有效 JSON"); } }
+      const res = await api(method, target, body, { timeoutMs: 30000 });
+      reply({ ok: true, data: res });
+    } catch (err) { reply({ ok: false, error: String((err && err.message) || err || "请求失败") }); }
+  };
+  window.addEventListener("message", bridge);
+  const pushTheme = () => {
+    if (!frame || !frame.contentWindow) return;
+    const root = document.documentElement;
+    const theme = (root.dataset.theme === "dark" || root.classList.contains("dark") || String(getComputedStyle(document.body).backgroundColor) === "rgb(11, 18, 32)") ? "dark" : "light";
+    frame.contentWindow.postMessage({ source: "liverecsync-host", type: "theme", theme: theme }, "*");
+  };
+  if (frame) frame.addEventListener("load", () => { pushTheme(); setTimeout(pushTheme, 120); });
+  const reload = $("#btnAgentPanelReload");
+  if (reload) reload.addEventListener("click", () => { if (frame) frame.src = src + "?v=" + Date.now(); });
 }
 
 function showComponentUpdateModal(id) {
@@ -3623,46 +4791,101 @@ async function showOldFiles(id) {
   load();
 }
 
-async function showPullDiagnostic(id) {
+function showPullDiagnostic(id) {
+  selfCheckUi.show(id);
+}
+
+async function showQuarantineFiles(id) {
   const host = hostById(id);
-  openLrModal("检测拉回 · " + ((host && host.name) || id),
-    '<div id="pullCheckBox" class="diag-box">正在检查隧道、Agent、任务、切片与本地临时文件…</div>',
-    '<button class="btn sm ghost" type="button" data-lr-modal-close="1">关闭</button><button class="btn sm" type="button" id="btnPullRecheck">重新检测</button>', true);
-  const load = async () => {
-    const box = $("#pullCheckBox");
-    if (!box) return;
-    box.innerHTML = '<div class="muted">正在检查隧道、Agent、任务、切片与本地临时文件…</div>';
+  if (state.quarantineTimer) { clearInterval(state.quarantineTimer); state.quarantineTimer = null; }
+  if (!host) return;
+  openLrModal("待确认文件 · " + (host.name || id),
+    '<div id="quarantineBox" class="diag-box">正在读取待确认与隔离文件…</div>',
+    '<button class="btn sm ghost" type="button" data-lr-modal-close="1">关闭</button><button class="btn sm ghost" type="button" id="btnOldFilesRefresh">检测旧文件</button><button class="btn sm" type="button" id="btnQuarantineRefresh">刷新</button>', true);
+  const fmtRemain = (deadline, now) => {
+    const s = Math.max(0, Number(deadline || 0) - Number(now || Math.floor(Date.now() / 1000)));
+    const d = Math.floor(s / 86400), h = Math.floor(s % 86400 / 3600), m = Math.floor(s % 3600 / 60);
+    return d > 0 ? d + "天 " + h + "小时" : h > 0 ? h + "小时 " + m + "分" : m + "分钟";
+  };
+  const paint = async () => {
+    const box = $("#quarantineBox");
+    if (!box) { if (state.quarantineTimer) { clearInterval(state.quarantineTimer); state.quarantineTimer = null; } return; }
     try {
-      const r = await api("GET", "api/remote-hosts/" + encodeURIComponent(id) + "/pull-check", undefined, { timeoutMs: 45000 });
-      const checks = Array.isArray(r.checks) ? r.checks : [];
-      box.innerHTML = '<div class="alert ' + (r.healthy ? "ok" : "bad") + '"><b>' + (r.healthy ? "检测通过" : "发现异常") + "：</b>" + esc(r.summary || "") + "</div>" +
-        '<div class="diag-list">' + checks.map(c =>
-          '<div class="diag-item ' + (c.ok ? "ok" : "bad") + '">' +
-            '<div class="diag-head"><span class="diag-mark">' + (c.ok ? "✓" : "✕") + "</span><b>" + esc(c.name || "") + "</b></div>" +
-            '<div class="diag-detail">' + esc(c.detail || "") + "</div>" +
-          "</div>"
-        ).join("") + "</div>" +
-        (r.generated_at ? '<div class="muted mt8" style="font-size:12px">检测时间：' + esc(fmtTime(r.generated_at)) + "</div>" : "");
+      const r = await api("GET", "api/remote-hosts/" + encodeURIComponent(id) + "/quarantine", undefined, { timeoutMs: 15000 });
+      if (!$("#quarantineBox")) return;
+      const active = (r.reviews || []).filter(x => ["pending", "recovering"].includes(x.status));
+      const history = (r.reviews || []).filter(x => !["pending", "recovering"].includes(x.status)).slice(-12).reverse();
+      let html = '<div class="alert ' + (active.length ? "warn" : "ok") + '"><b>' + (active.length ? "有 " + esc(String(active.length)) + " 个隔离分段等待确认" : "当前没有待确认的隔离分段") + "</b>" +
+        (active.length ? "。不处理将在7天内到期自动销毁；手动拉回可持续重试直到到期，成功保存的独立 .ts 由用户自行保管。" : "。") + "</div>";
+      html += active.map(x => '<div class="card" style="margin-top:10px;padding:12px">' +
+        '<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><b>' + esc((x.display_name || x.anchor_name || "未知直播间")) + ' · 分段 #' + esc(String(x.agent_seq)) + '</b><span class="badge ' + (x.status === "recovering" ? "finalizing" : "interrupted") + '">' + (x.status === "recovering" ? "手动拉回中" : "隔离待确认") + '</span><span class="fill"></span><span class="muted">剩余约 ' + esc(fmtRemain(x.deadline, r.now)) + '</span></div>' +
+        '<div class="muted mt8">' + esc(x.platform || "") + ' · ' + esc(fmtTime(x.started_at)) + ' · ' + esc(fmtSize(Number(x.size_bytes || 0))) + ' · 任务 ' + esc(String(x.task_id).slice(0, 16)) + '…</div>' +
+        '<div class="mt8"><b>失败原因：</b>' + esc(x.message || x.reason || "—") + '　自动尝试 ' + esc(String(x.auto_attempts || 0)) + ' 次（完整性 ' + esc(String(x.integrity_failures || 0)) + '，无进展 ' + esc(String(x.no_progress_failures || 0)) + '）</div>' +
+        '<div class="muted mt8">通知 Agent：' + esc(x.notify_state === "confirmed" ? "已确认并开始7天保护" : x.notify_state === "unsupported" ? "旧版 Agent 不支持，将等旧保留期清理" : x.notify_state === "failed" ? "同步失败，自动重试中" : "待同步") + (x.notified_at ? ' · ' + esc(fmtTime(x.notified_at)) : '') + ' · 手动尝试 ' + esc(String(x.manual_attempts || 0)) + ' 次</div>' +
+        (x.last_error ? '<div class="alert bad mt8">最近一次手动拉回：' + esc(x.last_error) + '</div>' : '') +
+        '<div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:10px"><button class="btn sm" type="button" data-qpull="' + esc(x.task_id) + '" data-qseq="' + esc(String(x.agent_seq)) + '"' + (x.status === "recovering" ? " disabled" : "") + '>' + (x.status === "recovering" ? "正在拉回…" : "拉回并留存 .ts") + '</button><button class="btn sm ghost danger" type="button" data-qdestroy="' + esc(x.task_id) + '" data-qseq="' + esc(String(x.agent_seq)) + '"' + (x.status === "recovering" ? " disabled" : "") + '>销毁远端文件</button></div></div>').join("");
+      html += '<div class="muted mt16" style="font-size:12px">保存规则：手动拉回校验通过后保存为独立 TS，不自动拼入已有 MP4；路径为“录像目录/远程失败文件/主机/平台/主播/日期/原文件前缀_缺段NNN.ts”。校验失败不写入成功目录，可继续重试。</div>';
+      if (history.length) html += '<details class="mt16"><summary>已处理历史（' + history.length + '）</summary>' + history.map(x => '<div class="diag-item"><b>' + esc(x.display_name || x.anchor_name) + ' · 分段 #' + esc(String(x.agent_seq)) + '</b>：' + esc(x.status === "recovered" ? "已恢复保存" : x.status === "destroyed" ? "用户已销毁" : "到期已清理") + (x.recovered_path ? ' · <span class="mono">' + esc(x.recovered_path) + '</span>' : '') + '</div>').join("") + '</details>';
+      const old = $("#oldFilesInline");
+      let oldHtml = old ? old.outerHTML : '<div id="oldFilesInline"></div>';
+      box.innerHTML = html + oldHtml;
+      if (old) { const fresh = $("#oldFilesInline"); if (fresh) fresh.innerHTML = old.innerHTML; }
+      $$('#quarantineBox [data-qpull]').forEach(b => b.addEventListener("click", async () => {
+        if (!confirm("确认手动拉回这个隔离分段？将尝试下载并校验，校验通过后保存为独立 .ts；失败后可继续重试。")) return;
+        b.disabled = true; b.textContent = "正在提交…";
+        try { const res = await api("POST", "api/remote-hosts/" + encodeURIComponent(id) + "/quarantine/" + encodeURIComponent(b.dataset.qpull) + "/" + encodeURIComponent(b.dataset.qseq) + "/pull", {}, { timeoutMs: 30000 }); toast((res && res.message) || "已开始手动拉回"); paint(); }
+        catch (e) { toast((e && e.message) || "提交失败", true); b.disabled = false; b.textContent = "拉回并留存 .ts"; }
+      }));
+      $$('#quarantineBox [data-qdestroy]').forEach(b => b.addEventListener("click", async () => {
+        if (!confirm("确认销毁该隔离分段的远程源文件？只销毁这一个分段，不删除其他未确认文件。\n销毁后不可恢复，本地隔离证据同步清理。")) return;
+        b.disabled = true; b.textContent = "正在销毁…";
+        try { const res = await api("POST", "api/remote-hosts/" + encodeURIComponent(id) + "/quarantine/" + encodeURIComponent(b.dataset.qdestroy) + "/" + encodeURIComponent(b.dataset.qseq) + "/destroy", {}, { timeoutMs: 30000 }); toast((res && res.message) || "已销毁"); loadRemoteHosts(); paint(); }
+        catch (e) { toast((e && e.message) || "销毁失败", true); b.disabled = false; b.textContent = "销毁远端文件"; }
+      }));
     } catch (e) {
-      box.innerHTML = '<div class="alert bad">检测失败：' + esc((e && e.message) || "未知错误") + "</div>";
+      if ($("#quarantineBox")) $("#quarantineBox").innerHTML = '<div class="alert bad">读取待确认文件失败：' + esc((e && e.message) || "未知错误") + "</div>";
     }
   };
-  const rb = $("#btnPullRecheck");
-  if (rb) rb.addEventListener("click", load);
-  load();
+  const loadOld = async () => {
+    const old = $("#oldFilesInline"); if (!old) return;
+    old.innerHTML = '<div class="muted mt12">正在检测远程旧文件…</div>';
+    try {
+      const r = await api("GET", "api/remote-hosts/" + encodeURIComponent(id) + "/old-files", undefined, { timeoutMs: 30000 });
+      const tasks = Array.isArray(r.tasks) ? r.tasks : [];
+      old.innerHTML = '<div class="mt16"><b>旧文件检测：</b><span class="muted">超24小时未拉回任务 ' + esc(String(r.old_tasks || 0)) + '，旧分段 ' + esc(String(r.old_segments || 0)) + '，共 ' + esc(fmtSize(Number(r.old_bytes || 0))) + '；旧文件检测仅提供概况，隔离处理以上方待确认列表为准。</span></div>' +
+        tasks.filter(t => t.unacked_segments > 0).slice(0, 20).map(t => '<div class="diag-item"><b>' + esc(t.anchor_name || ("任务 " + String(t.task_id).slice(0, 12))) + '</b>：未确认 ' + esc(String(t.unacked_segments)) + ' 段 · ' + esc(fmtSize(Number(t.unacked_bytes || 0))) + (t.expired ? ' · 已过期/销毁' : '') + '</div>').join("");
+    } catch (e) { old.innerHTML = '<div class="alert bad mt12">检测旧文件失败：' + esc((e && e.message) || "未知错误") + "</div>"; }
+  };
+  const qr = $("#btnQuarantineRefresh"); if (qr) qr.addEventListener("click", paint);
+  const ob = $("#btnOldFilesRefresh"); if (ob) ob.addEventListener("click", loadOld);
+  paint(); state.quarantineTimer = setInterval(paint, 2000);
 }
 
 async function remoteHostAction(id, action, extra) {
   if (state.remoteBusy.has(id)) return;
   state.remoteBusy.add(id);
+  // 立即重绘让按钮进入忙碌态并释放原按钮焦点；否则 renderRemoteHosts 的
+  // “焦点在主机卡片内不重绘”保护会把停用/启用后的更新挂起，直到用户点到别处。
+  renderRemoteHosts(true);
   try {
     const res = await api("POST", "api/remote-hosts/" + encodeURIComponent(id) + "/action", Object.assign({ action: action }, extra || {}), { timeoutMs: 30000 });
-    toast((res && res.message) || "操作完成");
-    await loadRemoteHosts();
+    const actionTitles = { enable: "远程主机已启用", disable: "远程主机已停用", test: "远程主机连接测试完成" };
+    const hostForToast = hostById(id);
+    const hostLabel = (hostForToast && hostForToast.name) || "远程主机";
+    if ((action === "enable" || action === "disable") && res && res.ok !== false && hostForToast) {
+      // 先用服务端已确认的结果更新当前卡片，再强制拉取完整状态（含修订号校验）。
+      hostForToast.enabled = action === "enable";
+      renderRemoteHosts(true);
+    }
+    toast((res && res.message) || (hostLabel + " 操作已完成"), false,
+      { title: actionTitles[action] || "远程主机操作完成", source: "远程主机", key: "remote-host:" + id + ":" + action + ":" + Date.now(), timeout: 4500 });
+    await loadRemoteHosts({ force: true });
   } catch (e) {
     toast((e && e.message) || "操作失败", true);
+    await loadRemoteHosts({ force: true });
   } finally {
     state.remoteBusy.delete(id);
+    renderRemoteHosts(true);
   }
 }
 
@@ -3675,7 +4898,8 @@ async function deleteRemoteHostFlow(host, force) {
     }
     try {
       const res = await api("DELETE", "api/remote-hosts/" + encodeURIComponent(id), { force: !!force, confirm_switch: false }, { timeoutMs: 15000 });
-      toast((res && res.message) || "操作完成");
+      toast((res && res.message) || ("远程主机「" + (host.name || host.id) + "」配置已删除"), false,
+        { title: "远程主机配置已删除", source: "远程主机", key: "remote-host-delete:" + id, timeout: 4500 });
       await loadRemoteHosts();
       return;
     } catch (e) {
@@ -3917,9 +5141,9 @@ function initRemoteUi() {
     const host = hostById(id);
     if (!host) return;
     const act = btn.dataset.ract;
-    if (act === "logs") showHostLogs(id);
-    else if (act === "pull-check") showPullDiagnostic(id);
-    else if (act === "old-files") showOldFiles(id);
+    if (act === "agent-panel") showAgentPanel(id);
+    else if (act === "self-check" || act === "pull-check") showPullDiagnostic(id);
+    else if (act === "quarantine" || act === "old-files") showQuarantineFiles(id);
     else if (act === "edit") openHostEditor(host);
     else if (act === "upgrade") {
       showComponentUpdateModal(id);
@@ -3946,15 +5170,90 @@ function initRemoteUi() {
   // Modal overlays are locked: only explicit modal buttons/X may close them.
 }
 
-/* ------------------------------ 启动 ------------------------------ */
+/* 通知模块统一跳转：只接受后端白名单动作，交给现有页面/弹窗完成处理。 */
+async function navigateNotificationAction(action) {
+  const route = String((action && action.route) || "");
+  if (route === "settings_logs") {
+    settingsState.group = "logs";
+    if (!switchView("settings")) return false;
+    applySettingsGroup();
+    return true;
+  }
+  if (route === "settings") return switchView("settings");
+  if (["home", "rooms", "logs", "files"].includes(route)) return switchView(route);
+  if (["remote", "remote_quarantine", "remote_selfcheck", "remote_oldfiles", "remote_upgrade"].includes(route)) {
+    if (!switchView("remote")) return false;
+    const id = String((action && action.host_id) || "");
+    if (!id) return true;
+    if (!hostById(id)) {
+      try { await loadRemoteHosts({ toastError: false }); } catch (_) {}
+    }
+    if (!hostById(id)) {
+      toast("主机配置已不存在或事项已处理", true);
+      return true;
+    }
+    if (route === "remote_quarantine") await showQuarantineFiles(id);
+    else if (route === "remote_oldfiles") {
+      await showQuarantineFiles(id);
+      setTimeout(() => { const b = $("#btnOldFilesRefresh"); if (b) b.click(); }, 120);
+    } else if (route === "remote_selfcheck") showPullDiagnostic(id);
+    else if (route === "remote_upgrade") showComponentUpdateModal(id);
+    return true;
+  }
+  return false;
+}
+
+/* 真实页面高亮导览：仅提示气泡接收按钮；第一步真实卡片通过遮罩缺口可点击，后续步骤拦截对实际页面的误操作。 */
+const onboardingRoot = $("#onboardingRoot");
+if (onboardingRoot) onboardingRoot.addEventListener("click", e => {
+  const t = e.target;
+  if (!t || !t.closest) return;
+  if (t.closest("[data-tour-confirm-current]")) { onboardingConfirmCurrentDirectory(); return; }
+  if (t.closest("[data-tour-retry-storage]")) { onboardingRetryStorage(); return; }
+  if (t.closest("[data-tour-next]")) { onboardingTourNext(); return; }
+  if (t.closest("[data-tour-back]")) { onboardingTourBack(); return; }
+  if (t.closest("[data-tour-skip]")) { onboardingSkip(); return; }
+  if (t.closest("[data-tour-complete]")) { onboardingComplete(); return; }
+});
+document.addEventListener("keydown", e => {
+  const root = $("#onboardingRoot");
+  if (!root || root.hidden || !ONBOARDING_TOUR.active) return;
+  if (e.key === "Escape") {
+    // 引导只能通过明确的按钮结束/推进；Esc 不会关闭，第一步尤其不可绕过。
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    return;
+  }
+  if (e.key === "Tab") {
+    const dialog = $("#tourTooltip");
+    if (!dialog) return;
+    const focusables = $$('button:not([disabled]),[href],input:not([disabled]),select:not([disabled]),textarea:not([disabled]),[tabindex]:not([tabindex="-1"])', dialog).filter(el => el.offsetParent !== null);
+    if (!focusables.length) { e.preventDefault(); try { dialog.focus(); } catch (_) {} return; }
+    const first = focusables[0], last = focusables[focusables.length - 1];
+    if (e.shiftKey && (document.activeElement === first || !dialog.contains(document.activeElement) || document.activeElement === dialog)) {
+      e.preventDefault(); try { last.focus(); } catch (_) {}
+    } else if (!e.shiftKey && (document.activeElement === last || !dialog.contains(document.activeElement) || document.activeElement === dialog)) {
+      e.preventDefault(); try { first.focus(); } catch (_) {}
+    }
+  }
+}, true);
+window.addEventListener("resize", () => { if (onboardingTourIsActive()) onboardingTourPosition(); });
+window.addEventListener("scroll", () => { if (onboardingTourIsActive()) onboardingTourPosition(); }, true);
+
 /* ------------------------------ 启动 ------------------------------ */
 
 function boot() {
+  notificationsUi = createNotificationsUi({
+    $, esc, api, fmtTime,
+    navigate: navigateNotificationAction,
+  });
+  notificationsUi.start();
   initHost();
   initRemoteUi();
   switchView("home", { initial: true });
+  initOnboardingGuide(0);
   setInterval(pollTick, 3000);
-  setInterval(logTick, 5000);
+  logPage.startPolling();
   setInterval(tickLiveDurations, 1000);
 }
 

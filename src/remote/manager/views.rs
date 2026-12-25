@@ -24,6 +24,22 @@ impl RemoteManager {
             }))
         };
         let has_fallback = self.fallback_rooms.read().await.contains_key(&room_id);
+        if has_fallback {
+            // Local fallback owns the runtime. Remote session Draining/Completed
+            // transitions (including reconcile calls from background merge/pull)
+            // may only refresh remote metadata here; they must never rewrite the
+            // local recorder's status, stopping flag, liveness or recording id.
+            state.set_runtime(room_id, |rt| {
+                rt.remote_host_id = None;
+                rt.remote_host_name = None;
+                rt.local_fallback_active = true;
+                rt.remote_phase = Some("local_fallback".into());
+                rt.remote_pending_segments = 0;
+                rt.remote_queued_seconds = 0.0;
+                rt.remote_error = None;
+            }).await;
+            return;
+        }
         let required_disabled = room.as_ref().map(|r| !r.enabled).unwrap_or(true) || state.paused.load(Ordering::SeqCst);
         let draining = has_session && !required_disabled;
         state.set_runtime(room_id, |rt| {
@@ -135,6 +151,7 @@ impl RemoteManager {
         let hosts = self.hosts.read().await.clone();
         let runtime = self.runtime.read().await.clone();
         let sessions = self.sessions.read().await.clone();
+        let quarantine_recent = self.quarantine_reviews.read().await.clone();
         let rooms_snapshot = if let Some(st) = self.state_ref() {
             st.rooms.read().await.clone()
         } else {
@@ -317,6 +334,10 @@ impl RemoteManager {
                     can_online_update: agent_can_hot_upgrade && !version_lt(current_agent, "1.0.21"),
                 },
             ];
+            let mine: Vec<&crate::remote::models::QuarantineReview> = quarantine_recent.iter().filter(|r| r.host_id == host.id && matches!(r.status.as_str(), "pending" | "recovering")).collect();
+            let quarantine_pending_count = mine.len() as u32;
+            let quarantine_pending_bytes = mine.iter().map(|r| r.size_bytes).sum();
+            let quarantine_earliest_deadline = mine.iter().map(|r| r.deadline).filter(|d| *d > 0).min().unwrap_or(0);
             views.push(RemoteHostUi {
                 host: host.clone(),
                 status: state,
@@ -354,6 +375,9 @@ impl RemoteManager {
                 can_delete,
                 delete_block_reason,
                 deleting: host.deletion_requested,
+                quarantine_pending_count,
+                quarantine_pending_bytes,
+                quarantine_earliest_deadline,
             });
         }
         RemoteHostList { hosts: views, totals }
@@ -408,17 +432,22 @@ impl RemoteManager {
                     remote_host_name: active.map(|a| a.host_name.clone()),
                     local_fallback_active: s.local_fallback_active && s.handed_over,
                     session_id: Some(s.id.clone()),
-                    phase: Some(match s.status {
-                        SessionStatus::Active => if s.ending { "draining" } else { "recording" }.into(),
-                        SessionStatus::Reconnecting => "reconnecting".into(),
-                        SessionStatus::FallbackWait => "fallback_wait".into(),
-                        SessionStatus::Draining => "draining".into(),
-                        SessionStatus::Completed => "completed".into(),
-                        SessionStatus::Failed => "failed".into(),
+                    phase: Some(if s.local_fallback_active && s.handed_over {
+                        "local_fallback".into()
+                    } else {
+                        match s.status {
+                            SessionStatus::Active => if s.ending { "draining" } else { "recording" }.into(),
+                            SessionStatus::Reconnecting => "reconnecting".into(),
+                            SessionStatus::FallbackWait => "fallback_wait".into(),
+                            SessionStatus::Draining => "draining".into(),
+                            SessionStatus::Completed => "completed".into(),
+                            SessionStatus::Failed => "failed".into(),
+                        }
                     }),
                     stopping: !self.shutdown.load(Ordering::SeqCst)
                         && self.state_ref().map(|st| !st.paused.load(Ordering::SeqCst)).unwrap_or(true)
-                        && (s.ending || s.status == SessionStatus::Draining),
+                        && (s.ending || s.status == SessionStatus::Draining)
+                        && !s.local_fallback_active,
                     pending_segments: s.pending_download_count(),
                     queued_seconds: s.current_group_duration,
                     last_error: s.last_error.clone(),
@@ -437,7 +466,10 @@ impl RemoteManager {
                     local_fallback_active: true,
                     session_id: Some(fb.session_id.clone()),
                     phase: Some("local_fallback".into()),
-                    stopping: true,
+                    // Fallback ownership means local capture owns the room, not
+                    // that the remote side is still stopping. Local runtime owns
+                    // stopping/finalizing; this marker must remain false.
+                    stopping: false,
                     pending_segments: out.get(room_id).map(|x| x.pending_segments).unwrap_or(0),
                     queued_seconds: out.get(room_id).map(|x| x.queued_seconds).unwrap_or(0.0),
                     last_error: None,
@@ -507,13 +539,39 @@ impl RemoteManager {
 
     pub async fn clear_room_fallback(&self, room_id: u64) {
         self.fallback_rooms.write().await.remove(&room_id);
-        // Drop fully-finished fallback sessions from UI mapping but keep their drain jobs in the
-        // background until they mark themselves Completed/Failed.
-        let _ = room_id;
+        // Release both the in-memory ownership and its durable marker. `handed_over`
+        // stays as history; `local_fallback_active` is the current ownership flag used
+        // by restart recovery. Remote drain jobs remain untouched.
+        let mut sessions = self.sessions.write().await;
+        let mut changed = false;
+        for s in sessions.iter_mut().filter(|s| s.room_id == room_id) {
+            if s.local_fallback_active {
+                s.local_fallback_active = false;
+                changed = true;
+            }
+        }
+        if changed {
+            if let Err(e) = self.store.save_sessions(&sessions) {
+                tracing::error!(room_id, error = %e, "保存兜底释放状态失败");
+            }
+        }
     }
 
     pub async fn clear_all_fallbacks(&self) {
         self.fallback_rooms.write().await.clear();
+        let mut sessions = self.sessions.write().await;
+        let mut changed = false;
+        for s in sessions.iter_mut() {
+            if s.local_fallback_active {
+                s.local_fallback_active = false;
+                changed = true;
+            }
+        }
+        if changed {
+            if let Err(e) = self.store.save_sessions(&sessions) {
+                tracing::error!(error = %e, "保存全部兜底释放状态失败");
+            }
+        }
     }
 
     pub(crate) async fn host_snapshots(&self, excluded: &HashSet<String>) -> (Vec<RemoteHost>, Vec<HostSnapshot>, bool) {

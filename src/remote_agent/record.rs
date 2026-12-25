@@ -21,7 +21,7 @@ use crate::remote::models::{OldFileTask, StreamFingerprint, OLD_FILE_WARN_HOURS}
 use crate::remote::planner::validate_hysteria_network;
 use crate::remote::protocol::{
     AgentConfigAck, AgentConfigApply, AgentFileConfig, AgentHealth, AgentSimpleResponse,
-    AgentComponentUpdateRequest, AgentComponentUpdateStatus, AgentStaleFilesView, AgentTaskCreated, AgentTaskView, AgentTasksView, CreateTaskRequest, SegmentMeta,
+    AgentComponentUpdateRequest, AgentComponentUpdateStatus, AgentStaleFilesView, AgentTaskCreated, AgentTaskView, AgentTasksView, CreateTaskRequest, SegmentMeta, SegmentQuarantineInfo,
 };
 use crate::remote::store::write_json_atomic;
 
@@ -63,6 +63,9 @@ impl AgentPaths {
     }
     pub fn tasks_file(&self) -> PathBuf {
         self.data.join("tasks.json")
+    }
+    pub fn task_journal_dir(&self) -> PathBuf {
+        self.data.join("task-journal")
     }
     pub fn pending_reload_file(&self) -> PathBuf {
         self.data.join("pending-reload.json")
@@ -261,7 +264,8 @@ impl AgentState {
                 let Some(task) = tasks.get_mut(&id) else { continue };
                 if matches!(task.view.status.as_str(), "ended" | "failed") {
                     let ended = task.view.ended_at.unwrap_or(task.view.updated_at);
-                    if task.view.expiry_reason.is_none() && now.saturating_sub(ended) >= ttl_secs as i64 {
+                    if task.view.expiry_reason.is_none() && now.saturating_sub(ended) >= ttl_secs as i64
+                        && !task.view.segments.iter().any(|s| s.quarantine.as_ref().map(|q| q.state == "pending_review").unwrap_or(false)) {
                         let mut count = 0u32;
                         let mut bytes = 0u64;
                         for seg in task.view.segments.iter_mut() {
@@ -306,80 +310,53 @@ impl AgentState {
             let task_id = line.split_whitespace().nth(1).and_then(|s| s.strip_prefix("task=")).unwrap_or("").to_string();
             self.write_audit(&task_id, &line);
         }
+        self.expire_quarantine_reviews(now).await;
         self.prune_task_history();
         self.rotate_append_logs();
     }
 
     fn rotate_append_logs(&self) {
-        for name in ["hysteria.log", "net.log"] {
-            let path = self.paths.logs.join(name);
-            let Ok(meta) = fs::metadata(&path) else { continue };
-            if meta.len() < 10 * 1024 * 1024 {
-                continue;
-            }
-            let rotated = self.paths.logs.join(format!("{name}.1"));
-            let _ = fs::copy(&path, &rotated);
-            let _ = fs::OpenOptions::new().write(true).open(&path).and_then(|f| f.set_len(0));
-        }
-        self.prune_task_log_budget();
+        let settings = crate::remote::ui::load_settings(&self.paths.root);
+        let active = self.active_task_ids();
+        let _ = super::log_manager::maintain(&self.paths.logs, &settings, &active);
     }
 
-    fn prune_task_log_budget(&self) {
-        const MAX_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
-        let active: std::collections::HashSet<String> = {
-            let tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
-            tasks.values().filter(|t| matches!(t.view.status.as_str(), "starting" | "recording" | "stopping"))
-                .map(|t| t.view.id.clone()).collect()
-        };
-        let mut files: Vec<(std::time::SystemTime, u64, PathBuf, String)> = Vec::new();
-        let Ok(entries) = fs::read_dir(&self.paths.logs) else { return };
-        let mut total = 0u64;
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().to_string();
-            if !name.starts_with("task-") || !name.contains(".log") { continue; }
-            let task_id = name.strip_prefix("task-").and_then(|s| s.split(".log").next()).unwrap_or("").to_string();
-            let Ok(meta) = entry.metadata() else { continue };
-            if !meta.is_file() { continue; }
-            total = total.saturating_add(meta.len());
-            files.push((meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH), meta.len(), entry.path(), task_id));
-        }
-        if total <= MAX_TOTAL_BYTES { return; }
-        files.sort_by_key(|(m, _, _, _)| *m);
-        for (_, len, path, task_id) in files {
-            if total <= MAX_TOTAL_BYTES { break; }
-            if active.contains(&task_id) { continue; }
-            if fs::remove_file(&path).is_ok() {
-                total = total.saturating_sub(len);
-            }
-        }
+    pub fn active_task_ids(&self) -> std::collections::HashSet<String> {
+        let tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
+        tasks.values().filter(|t| matches!(t.view.status.as_str(), "starting" | "recording" | "stopping"))
+            .map(|t| t.view.id.clone()).collect()
     }
 
     fn prune_task_history(&self) {
         let now = Utc::now().timestamp();
+        let retention_days = crate::remote::ui::load_policy(&self.paths.root).retention_days;
         let mut tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
         let mut terminal: Vec<(String, i64)> = tasks
             .values()
             .filter(|t| matches!(t.view.status.as_str(), "ended" | "failed"))
+            .filter(|t| !t.view.segments.iter().any(|s| s.quarantine.as_ref().map(|q| q.state == "pending_review").unwrap_or(false)))
             .map(|t| (t.view.id.clone(), t.view.expired_at.or(t.view.ended_at).unwrap_or(t.view.updated_at)))
             .collect();
         terminal.sort_by_key(|(_, ts)| *ts);
         let mut remove: Vec<String> = Vec::new();
         for (id, ts) in terminal.iter() {
-            if now.saturating_sub(*ts) > 7 * 86_400 {
+            if now.saturating_sub(*ts) > (retention_days.saturating_mul(86_400) as i64) {
                 remove.push(id.clone());
-            }
-        }
-        if terminal.len() > 500 {
-            let excess = terminal.len() - 500;
-            for (id, _) in terminal.iter().take(excess) {
-                if !remove.contains(id) {
-                    remove.push(id.clone());
-                }
             }
         }
         for id in &remove {
             tasks.remove(id);
-            let _ = fs::remove_file(self.paths.logs.join(format!("task-{id}.log")));
+            let _ = fs::remove_file(self.paths.task_journal_dir().join(format!("{id}.jsonl")));
+            if let Ok(entries) = fs::read_dir(&self.paths.logs) {
+                let prefix = format!("task-{id}.log");
+                let events = format!("task-events-{id}.log");
+                for e in entries.flatten() {
+                    let name = e.file_name().to_string_lossy().to_string();
+                    if name == events || name.starts_with(&format!("{events}.")) || name == prefix || name.starts_with(&format!("{prefix}.")) {
+                        let _ = fs::remove_file(e.path());
+                    }
+                }
+            }
             let _ = fs::remove_dir_all(self.paths.recordings.join(id));
         }
     }
@@ -430,6 +407,104 @@ impl AgentState {
             warn_hours: OLD_FILE_WARN_HOURS,
             generated_at: now,
             tasks: list,
+        }
+    }
+
+    /// Idempotent final outcome report from the authenticated App controller.
+    /// A retry of the same report never extends the original seven-day deadline.
+    pub async fn report_segment_quarantine(
+        &self, task_id: &str, seq: u32, reason: &str, message: &str,
+        auto_attempts: u32, integrity_failures: u32, no_progress_failures: u32,
+    ) -> Result<SegmentQuarantineInfo, AgentError> {
+        validate_task_id_str(task_id)?;
+        let now = Utc::now().timestamp();
+        let mut changed = false;
+        let (info, size) = {
+            let mut tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
+            let task = tasks.get_mut(task_id).ok_or_else(|| AgentError::new(404, "not_found", "录制任务不存在"))?;
+            let seg = task.view.segments.iter_mut().find(|s| s.seq == seq)
+                .ok_or_else(|| AgentError::new(404, "segment_not_found", "任务分段不存在"))?;
+            if seg.acked { return Err(AgentError::new(409, "acked", "该分段已经成功拉回并确认")); }
+            if seg.destroyed { return Err(AgentError::new(409, "destroyed", "该远程分段已经销毁")); }
+            if let Some(existing) = seg.quarantine.as_ref() { (existing.clone(), seg.size_bytes) }
+            else {
+                let info = SegmentQuarantineInfo {
+                    state: "pending_review".into(), reason: reason.chars().take(80).collect(),
+                    message: crate::logging::redact(message).chars().take(500).collect(),
+                    reported_at: now, deadline: now.saturating_add(crate::remote::protocol::QUARANTINE_REVIEW_DAYS.saturating_mul(86_400)),
+                    auto_attempts, integrity_failures, no_progress_failures,
+                    resolved_at: None, resolution: None,
+                };
+                seg.quarantine = Some(info.clone());
+                task.view.updated_at = now;
+                changed = true;
+                (info, seg.size_bytes)
+            }
+        };
+        if changed {
+            super::log_manager::append_event_from(
+                &self.paths.task_journal_dir(), task_id, "app", "warn", "app_quarantine",
+                &format!("App报告分段 #{seq} 自动拉回多次失败并隔离，原因 {reason}，等待用户确认；保留至 {}", info.deadline),
+                Some(serde_json::json!({"segment":seq,"reason":reason,"deadline":info.deadline,"attempts":auto_attempts,
+                    "integrity_failures":integrity_failures,"no_progress_failures":no_progress_failures,"size_bytes":size})),
+            );
+            self.persist_tasks().await.map_err(|e| AgentError::new(500, "io", e))?;
+            let line = format!("APP_QUARANTINED task={} segment={} reason={} bytes={} deadline={}", task_id, seq, reason, size, info.deadline);
+            tracing::warn!("{}", line);
+            self.write_audit(task_id, &line);
+        }
+        Ok(info)
+    }
+
+    /// Delete exactly one un-ACKed source segment. Used by the user's explicit
+    /// quarantine decision or by the Agent's seven-day expiry. Never touches
+    /// other segments of the same task and never masquerades as delivery ACK.
+    pub async fn destroy_quarantined_segment(&self, task_id: &str, seq: u32, reason: &str) -> Result<(u32, u64, bool), AgentError> {
+        validate_task_id_str(task_id)?;
+        let now = Utc::now().timestamp();
+        let (bytes, changed) = {
+            let mut tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
+            let task = tasks.get_mut(task_id).ok_or_else(|| AgentError::new(404, "not_found", "录制任务不存在"))?;
+            let seg = task.view.segments.iter_mut().find(|s| s.seq == seq)
+                .ok_or_else(|| AgentError::new(404, "segment_not_found", "任务分段不存在"))?;
+            if seg.acked { return Err(AgentError::new(409, "acked", "该分段已正常拉回确认，不能按隔离文件销毁")); }
+            let q = seg.quarantine.as_mut().ok_or_else(|| AgentError::new(409, "not_quarantined", "该分段不在隔离待确认状态"))?;
+            if seg.destroyed || q.state == "resolved" { return Ok((0, seg.size_bytes, false)); }
+            if q.state != "pending_review" { return Err(AgentError::new(409, "not_pending_review", "该分段隔离状态不可销毁")); }
+            seg.destroyed = true;
+            seg.destroy_reason = Some(reason.into());
+            q.state = "resolved".into(); q.resolved_at = Some(now); q.resolution = Some(reason.into());
+            task.view.updated_at = now;
+            task.view.expired_at.get_or_insert(now);
+            task.view.expired_segments = task.view.expired_segments.saturating_add(1);
+            task.view.expired_bytes = task.view.expired_bytes.saturating_add(seg.size_bytes);
+            (seg.size_bytes, true)
+        };
+        if changed {
+            self.delete_segment_file(task_id, seq);
+            self.persist_tasks().await.map_err(|e| AgentError::new(500, "io", e))?;
+            let line = format!("QUARANTINE_DESTROYED task={} segment={} reason={} bytes={}", task_id, seq, reason, bytes);
+            tracing::warn!("{}", line);
+            self.write_audit(task_id, &line);
+            super::log_manager::append_event_from(
+                &self.paths.task_journal_dir(), task_id, "agent", "warn", "quarantine_released",
+                &format!("隔离分段 #{seq} 的远程源文件已释放：{reason}（{bytes} 字节）"),
+                Some(serde_json::json!({"segment":seq,"resolution":reason,"bytes":bytes})),
+            );
+        }
+        Ok((1, bytes, changed))
+    }
+
+    async fn expire_quarantine_reviews(&self, now: i64) {
+        let due: Vec<(String, u32)> = {
+            let tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
+            tasks.values().flat_map(|t| t.view.segments.iter().filter_map(move |s| {
+                s.quarantine.as_ref().filter(|q| q.state == "pending_review" && q.deadline <= now)
+                    .map(|_| (t.view.id.clone(), s.seq))
+            })).collect()
+        };
+        for (task_id, seq) in due {
+            let _ = self.destroy_quarantined_segment(&task_id, seq, "quarantine_review_expired").await;
         }
     }
 
@@ -547,6 +622,16 @@ impl AgentState {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .sample(&self.paths.root);
+        let (quarantine_pending_segments, quarantine_pending_bytes, quarantine_earliest_deadline) = {
+            let map = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
+            let mut count = 0u32; let mut bytes = 0u64; let mut earliest = i64::MAX;
+            for seg in map.values().flat_map(|t| t.view.segments.iter()) {
+                if let Some(q) = seg.quarantine.as_ref().filter(|q| q.state == "pending_review") {
+                    count += 1; bytes = bytes.saturating_add(seg.size_bytes); earliest = earliest.min(q.deadline);
+                }
+            }
+            (count, bytes, if earliest == i64::MAX { 0 } else { earliest })
+        };
         AgentHealth {
             ok: true,
             protocol_version: crate::remote::protocol::AGENT_PROTOCOL_VERSION,
@@ -560,6 +645,9 @@ impl AgentState {
             max_recordings: cfg.max_recordings,
             task_ids,
             metrics,
+            quarantine_pending_segments,
+            quarantine_pending_bytes,
+            quarantine_earliest_deadline,
         }
     }
 
@@ -634,6 +722,11 @@ impl AgentState {
             expired_bytes: 0,
             ffmpeg_pid: None,
             ffmpeg_start_ticks: None,
+            room_id: req.room_id.chars().take(40).collect(),
+            platform: req.platform.chars().take(32).collect(),
+            room_key: req.room_key.chars().take(100).collect(),
+            anchor_name: req.anchor_name.chars().take(140).collect(),
+            display_name: req.display_name.chars().take(240).collect(),
         };
         let stop_requested = Arc::new(AtomicBool::new(false));
         let stop_reason = Arc::new(StdMutex::new(None));
@@ -649,6 +742,9 @@ impl AgentState {
             );
         }
         self.persist_tasks().await.map_err(|e| AgentError::new(500, "io", e))?;
+        super::log_manager::append_event(&self.paths.task_journal_dir(), &req.task_id, "info", "created",
+            &format!("任务已创建：{} {}，分段 {} 秒", if req.platform.is_empty() { "未知平台" } else { &req.platform },
+                if req.display_name.is_empty() { &req.anchor_name } else { &req.display_name }, req.segment_secs));
         let state = self.clone();
         let id = req.task_id.clone();
         let cfg_task = cfg.clone();
@@ -753,6 +849,13 @@ impl AgentState {
             if let Some(task) = tasks.get_mut(task_id) {
                 if let Some(seg) = task.view.segments.iter_mut().find(|s| s.seq == seq) {
                     seg.acked = true;
+                    if let Some(q) = seg.quarantine.as_mut() {
+                        if q.state == "pending_review" {
+                            q.state = "resolved".into();
+                            q.resolved_at = Some(Utc::now().timestamp());
+                            q.resolution = Some("manual_recovery_acked".into());
+                        }
+                    }
                 }
                 task.view.updated_at = Utc::now().timestamp();
             }
@@ -1189,6 +1292,8 @@ async fn adopt_ffmpeg_task(state: Arc<AgentState>, task_id: String, pid: u32, st
                     let mut tasks = state.tasks.lock().unwrap_or_else(|e| e.into_inner());
                     if let Some(task) = tasks.get_mut(&task_id) {
                         if !task.view.segments.iter().any(|s| s.seq == *seq) {
+                            super::log_manager::append_event(&state.paths.task_journal_dir(), &task_id, "info", "segment_ready",
+                                &format!("分段 #{seq} 已完成并探测：{} 字节，{:.2} 秒", meta.size_bytes, meta.duration_sec));
                             task.view.segments.push(meta);
                             task.view.segments.sort_by_key(|s| s.seq);
                         }
@@ -1227,6 +1332,8 @@ async fn adopt_ffmpeg_task(state: Arc<AgentState>, task_id: String, pid: u32, st
                 let mut tasks = state.tasks.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(task) = tasks.get_mut(&task_id) {
                     if !task.view.segments.iter().any(|s| s.seq == seq) {
+                        super::log_manager::append_event(&state.paths.task_journal_dir(), &task_id, "info", "segment_ready",
+                            &format!("分段 #{seq} 已完成并探测：{} 字节，{:.2} 秒", meta.size_bytes, meta.duration_sec));
                         task.view.segments.push(meta);
                         task.view.segments.sort_by_key(|s| s.seq);
                     }
@@ -1274,9 +1381,9 @@ async fn run_task(
         let mut tasks = state.tasks.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(task) = tasks.get_mut(&task_id) {
             task.view.status = status.into();
-            task.view.stop_reason = ended_reason;
+            task.view.stop_reason = ended_reason.clone();
         if error.is_some() {
-            task.view.last_error = error;
+            task.view.last_error = error.clone();
         }
         task.view.ended_at = Some(Utc::now().timestamp());
         task.view.updated_at = Utc::now().timestamp();
@@ -1285,6 +1392,13 @@ async fn run_task(
         }
     }
     let _ = state.persist_tasks().await;
+    let level = if status == "failed" { "error" } else { "info" };
+    let reason = ended_reason.clone().unwrap_or_else(|| "unknown".into());
+    let message = match &error {
+        Some(e) => format!("任务结束：status={status}，原因={reason}，错误={e}"),
+        None => format!("任务结束：status={status}，原因={reason}"),
+    };
+    super::log_manager::append_event(&state.paths.task_journal_dir(), &task_id, level, "finished", &message);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1300,7 +1414,9 @@ async fn run_ffmpeg_task(
 ) -> Result<String, String> {
     let ffmpeg = state.ffmpeg_path(cfg);
     let pattern = task_dir.join("seg_%06d.ts");
-    let args = build_agent_ffmpeg_args(req, &pattern);
+    let mut args = build_agent_ffmpeg_args(req, &pattern);
+    let ffmpeg_log_level = crate::remote::ui::effective_ffmpeg_log_level(&state.paths.root);
+    if args.len() >= 4 { args[3] = ffmpeg_log_level.to_string(); }
     let helper = std::env::current_exe().map_err(|e| format!("定位 Agent 日志程序失败：{e}"))?;
     let helper_name = helper.file_name().and_then(|n| n.to_str()).unwrap_or("");
     let use_log_helper = std::env::var("LIVERECSYNC_DIRECT_FFMPEG_LOG").ok().as_deref() != Some("1")
@@ -1347,6 +1463,8 @@ async fn run_ffmpeg_task(
         (child, pid)
     };
     let start_ticks = proc_start_ticks(pid);
+    super::log_manager::append_event(&state.paths.task_journal_dir(), task_id, "info", "ffmpeg_started",
+        &format!("FFmpeg 已启动 PID {pid}，日志级别 {ffmpeg_log_level}，分段 {} 秒", req.segment_secs));
     {
         let mut tasks = state.tasks.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(task) = tasks.get_mut(task_id) {
@@ -1395,6 +1513,7 @@ async fn run_ffmpeg_task(
         }
         if stop_requested.load(Ordering::SeqCst) && !send_stop {
             send_stop = true;
+            super::log_manager::append_event(&state.paths.task_journal_dir(), task_id, "warn", "stop_signal", "收到停止请求，向 FFmpeg 发送中断信号");
             signal_int(Some(pid));
             signalled_at = Some(Instant::now());
         }
@@ -1407,6 +1526,7 @@ async fn run_ffmpeg_task(
                     *r = Some("disk_low".into());
                 }
                 drop(r);
+                super::log_manager::append_event(&state.paths.task_journal_dir(), task_id, "warn", "disk_low", "磁盘剩余空间不足，停止录制");
                 stop_requested.store(true, Ordering::SeqCst);
                 continue;
             }
@@ -1414,6 +1534,7 @@ async fn run_ffmpeg_task(
                 let mut r = stop_reason.lock().unwrap_or_else(|e| e.into_inner());
                 *r = Some("startup_timeout".into());
                 drop(r);
+                super::log_manager::append_event(&state.paths.task_journal_dir(), task_id, "error", "startup_timeout", "FFmpeg 45 秒内未产生有效分段，停止任务");
                 stop_requested.store(true, Ordering::SeqCst);
                 continue;
             }
@@ -1643,6 +1764,7 @@ async fn probe_segment(
                         acked: false,
                         destroyed: false,
                         destroy_reason: None,
+                        quarantine: None,
                     });
                 }
             }
@@ -1687,9 +1809,11 @@ mod expiry_tests {
                 seq: 1, size_bytes: size, sha256: "a".repeat(64), duration_sec: 2.0,
                 fingerprint: StreamFingerprint::default(), created_at: ended_at - 10,
                 acked: false, destroyed: false, destroy_reason: None,
+                quarantine: None,
             }],
             expired_at: None, expiry_reason: None, expired_segments: 0, expired_bytes: 0,
             ffmpeg_pid: None, ffmpeg_start_ticks: None,
+            room_id: String::new(), platform: String::new(), room_key: String::new(), anchor_name: String::new(), display_name: String::new(),
         }
     }
 
@@ -1760,6 +1884,55 @@ mod expiry_tests {
         assert_eq!(recovered.state, "failed");
         assert_eq!(recovered.current_component.as_deref(), Some("ffmpeg"));
         assert!(recovered.error.as_deref().unwrap_or("").contains("重启中断"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn quarantine_report_is_idempotent_protected_and_expires_only_its_segment() {
+        let root = std::env::temp_dir().join(format!("lr-agent-quarantine-{}", Utc::now().timestamp_nanos_opt().unwrap_or_default()));
+        let paths = AgentPaths::from_root(&root);
+        for d in [&paths.config, &paths.certs, &paths.data, &paths.recordings, &paths.logs, &paths.bin] { fs::create_dir_all(d).unwrap(); }
+        let cfg = AgentFileConfig {
+            root_dir: root.display().to_string(), bind_addr: "127.0.0.1:0".into(), agent_token: "t".into(),
+            hysteria: ProtoHysteria { listen_port: 24443, hop_start: 30000, hop_end: 30100, hop_interval_secs: 30, brutal_mbps: 50, salamander_password: "s".into(), hysteria_auth: "h".into() },
+            min_free_bytes: 0, reserve_bytes: 0, max_recordings: 2, config_revision: 1, unacked_ttl_days: 1,
+            ffmpeg_path: None, ffprobe_path: None, skip_firewall: true, hysteria_service: String::new(), agent_service: String::new(),
+        };
+        fs::write(paths.agent_config_file(), serde_json::to_vec(&cfg).unwrap()).unwrap();
+        let state = AgentState::init(paths.clone()).await.unwrap();
+        let now = Utc::now().timestamp();
+        let mut view = terminal_task("quarantine-task", now - 2 * 86400, 1234);
+        view.segments[0].acked = false;
+        let dir = paths.recordings.join(&view.id); fs::create_dir_all(&dir).unwrap(); fs::write(dir.join("seg_000001.ts"), b"important-source").unwrap();
+        state.tasks.lock().unwrap().insert(view.id.clone(), LiveTask { view, stop_requested: Arc::new(AtomicBool::new(false)), stop_reason: Arc::new(StdMutex::new(None)) });
+        state.persist_tasks().await.unwrap();
+        let first = state.report_segment_quarantine(&"quarantine-task".to_string(), 1, "integrity_failed", "3 failures token=secret", 5, 3, 0).await.unwrap();
+        assert_eq!(first.deadline, first.reported_at + 7 * 86400);
+        assert!(!first.message.contains("secret"));
+        // Repeated report is idempotent and cannot extend the retention deadline.
+        let second = state.report_segment_quarantine("quarantine-task", 1, "integrity_failed", "again", 6, 4, 0).await.unwrap();
+        assert_eq!(first.deadline, second.deadline);
+        assert_eq!(second.auto_attempts, 5);
+        // The task is old enough for generic TTL, but pending review protects its source.
+        state.expiry_scan().await;
+        assert!(dir.join("seg_000001.ts").exists(), "quarantine source must survive generic TTL");
+        {
+            let mut tasks = state.tasks.lock().unwrap();
+            let seg = &mut tasks.get_mut("quarantine-task").unwrap().view.segments[0];
+            assert!(!seg.destroyed && !seg.acked);
+            seg.quarantine.as_mut().unwrap().deadline = now - 1;
+        }
+        state.expiry_scan().await;
+        {
+            let tasks = state.tasks.lock().unwrap();
+            let seg = &tasks.get("quarantine-task").unwrap().view.segments[0];
+            assert!(seg.destroyed && !seg.acked, "expired quarantine is distinct from delivery ACK");
+            assert_eq!(seg.destroy_reason.as_deref(), Some("quarantine_review_expired"));
+            assert_eq!(seg.quarantine.as_ref().unwrap().resolution.as_deref(), Some("quarantine_review_expired"));
+        }
+        assert!(!dir.join("seg_000001.ts").exists());
+        let journal = paths.task_journal_dir().join("quarantine-task.jsonl");
+        assert!(journal.exists(), "both App report and expiry release must remain in independent structured journal");
         let _ = fs::remove_dir_all(&root);
     }
 }
@@ -1896,6 +2069,7 @@ mod tests {
             segment_secs: 300,
             min_free_bytes: 0,
             reserve_bytes: 0,
+            room_id: String::new(), platform: String::new(), room_key: String::new(), anchor_name: String::new(), display_name: String::new(),
         };
         let a = build_agent_ffmpeg_args(&req, Path::new("/tmp/seg_%06d.ts"));
         assert!(a.windows(2).any(|w| w == ["-segment_time", "300"]));

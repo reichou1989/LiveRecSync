@@ -118,6 +118,10 @@ pub enum ResolveError {
     SignerFailed(String),
     #[error("暂不支持：{0}")]
     Unsupported(String),
+    /// A known official share short-link. Resolution is intentionally local-only:
+    /// no network request is made; the caller shows the canonical long-link guidance.
+    #[error("{0}")]
+    ShortLinkUnsupported(String),
 }
 
 impl ResolveError {
@@ -136,6 +140,7 @@ impl ResolveError {
             ResolveError::UpstreamChanged(_) => "upstream_changed",
             ResolveError::SignerFailed(_) => "signer_failed",
             ResolveError::Unsupported(_) => "unsupported",
+            ResolveError::ShortLinkUnsupported(_) => "short_link_unsupported",
         }
     }
 
@@ -147,6 +152,7 @@ impl ResolveError {
                 | ResolveError::NotFound(_)
                 | ResolveError::AuthRequired(_)
                 | ResolveError::Unsupported(_)
+                | ResolveError::ShortLinkUnsupported(_)
                 | ResolveError::SignerFailed(_)
                 | ResolveError::UpstreamChanged(_)
                 | ResolveError::PaidRoom(_)
@@ -271,7 +277,7 @@ pub fn detect_platform(input: &str) -> Option<Platform> {
     let parsed = url::Url::parse(&candidate).ok()?;
     let host = parsed.host_str()?.to_ascii_lowercase();
     let is_host = |suffix: &str| host == suffix || host.ends_with(&format!(".{suffix}"));
-    if is_host("bilibili.com") || is_host("b23.tv") {
+    if is_host("bilibili.com") || is_host("b23.tv") || is_host("bili2233.cn") {
         Some(Platform::Bilibili)
     } else if is_host("douyin.com") || is_host("iesdouyin.com") {
         Some(Platform::Douyin)

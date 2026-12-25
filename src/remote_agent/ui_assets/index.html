@@ -1,0 +1,1409 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Agent 控制台</title>
+<style>
+:root{--bg:#f4f7fb;--panel:#fff;--panel2:#f7f9fc;--text:#142235;--muted:#64768d;--line:#dce4ee;--brand:#2563eb;--brand2:#0ea5a4;--ok:#15803d;--okbg:#e9f8ee;--warn:#b45309;--warnbg:#fff5df;--bad:#b91c1c;--badbg:#feecec;--info:#1d4ed8;--infobg:#eaf1ff;--shadow:0 10px 30px rgba(25,45,80,.08);--mono:ui-monospace,SFMono-Regular,Consolas,"Liberation Mono",monospace}
+body[data-theme=dark]{--bg:#0c1420;--panel:#131e2d;--panel2:#182638;--text:#e6eef8;--muted:#97a9bf;--line:#293a50;--brand:#60a5fa;--brand2:#2dd4bf;--ok:#86efac;--okbg:#123322;--warn:#fcd34d;--warnbg:#3c2d12;--bad:#fca5a5;--badbg:#3d191d;--info:#93c5fd;--infobg:#172b4a;--shadow:0 12px 34px rgba(0,0,0,.35)}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:14px/1.55 system-ui,-apple-system,"Segoe UI","Microsoft YaHei",sans-serif;transition:background .2s,color .2s}
+button,input,select{font:inherit}button{cursor:pointer}button:disabled{opacity:.55;cursor:default}
+.top{display:flex;align-items:center;gap:12px;padding:12px 20px;background:var(--panel);border-bottom:1px solid var(--line)}.logo{width:36px;height:36px;border-radius:11px;background:linear-gradient(135deg,var(--brand),var(--brand2));color:#fff;display:grid;place-items:center;font-weight:800;font-size:18px;box-shadow:var(--shadow)}.brand{flex:1;min-width:0}.title{font-weight:750;font-size:16px}.sub{font-size:12px;color:var(--muted);overflow-wrap:anywhere}.dot{display:inline-block;width:7px;height:7px;border-radius:50%;background:var(--ok);margin-right:5px}.dot.bad{background:var(--bad)}
+.tabs{display:flex;gap:4px;padding:6px 16px;background:var(--panel);border-bottom:1px solid var(--line);overflow-x:auto;scrollbar-width:none}.tabs button{border:1px solid transparent;background:transparent;color:var(--muted);padding:8px 14px;border-radius:9px;font-weight:600;white-space:nowrap}.tabs button:hover{background:var(--panel2);color:var(--text)}.tabs button.on{color:var(--brand);background:var(--info-bg,var(--infobg));background:var(--infobg)}
+main{padding:18px 20px 26px;max-width:1480px;margin:0 auto}.pane{display:none}.pane.on{display:block}
+.btn{border:1px solid var(--line);background:var(--panel);color:var(--text);padding:7px 12px;border-radius:9px;font-weight:550;transition:border-color .15s,background .15s}.btn:hover:not(:disabled){border-color:var(--brand);background:var(--panel2)}.btn.primary{background:var(--brand);border-color:var(--brand);color:#fff}.btn.primary:hover{filter:brightness(1.08);background:var(--brand)}.btn.ghost{background:transparent}.btn.danger{color:var(--bad);border-color:color-mix(in srgb,var(--bad) 40%,var(--line))}.btn.sm{padding:5px 9px;font-size:12px}.btn.on{border-color:var(--brand);color:var(--brand);background:var(--infobg)}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:14px;box-shadow:var(--shadow);padding:16px}.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(135px,1fr));gap:10px;margin-bottom:14px}.cards .card{padding:13px 15px;box-shadow:none;border-radius:12px}.k{font-size:12px;color:var(--muted)}.v{font-size:22px;font-weight:750;margin-top:3px;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+.panel-title{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:10px}.panel-title h2{font-size:15px;margin:0}.hint{color:var(--muted);font-size:12px}.fill{flex:1}.toolbar{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:12px}.toolbar input,.toolbar select,input[type=text],input[type=number],select{background:var(--panel);color:var(--text);border:1px solid var(--line);border-radius:9px;padding:7px 10px;min-width:0;outline:none}.toolbar input:focus,.toolbar select:focus,input:focus,select:focus{border-color:var(--brand);box-shadow:0 0 0 3px color-mix(in srgb,var(--brand) 16%,transparent)}
+.roll{overflow:auto;border:1px solid var(--line);border-radius:11px}table{width:100%;border-collapse:collapse;min-width:700px}th{font-size:12px;color:var(--muted);font-weight:600;text-align:left;padding:10px 11px;background:var(--panel2);border-bottom:1px solid var(--line);white-space:nowrap}td{padding:10px 11px;border-bottom:1px solid var(--line);vertical-align:top}tr:last-child td{border-bottom:0}tbody tr:hover{background:var(--panel2)}.mono{font-family:var(--mono);font-size:12px}.muted{color:var(--muted)}.num{font-variant-numeric:tabular-nums;white-space:nowrap}
+.pill{display:inline-flex;align-items:center;gap:4px;border-radius:999px;padding:3px 8px;font-size:12px;font-weight:650;white-space:nowrap;background:var(--panel2);color:var(--muted)}.pill.ok{background:var(--okbg);color:var(--ok)}.pill.bad{background:var(--badbg);color:var(--bad)}.pill.warn{background:var(--warnbg);color:var(--warn)}.pill.info{background:var(--infobg);color:var(--info)}.pill.plain{font-family:var(--mono);font-weight:500}
+.roomname{font-weight:650;max-width:230px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.tasksub{font-size:11px;color:var(--muted);margin-top:2px}.taskid{max-width:130px}.actions{display:flex;gap:5px;flex-wrap:wrap}.errorcell{max-width:270px;min-width:170px}.errtext{color:var(--bad);font-size:12px;overflow-wrap:anywhere;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}.reason{font-size:12px;margin-top:3px;color:var(--muted)}
+.banner{border:1px solid var(--line);background:var(--infobg);border-radius:11px;padding:9px 12px;margin-bottom:12px;font-size:13px}.banner.warn{background:var(--warnbg);border-color:transparent}.banner.bad{background:var(--badbg);border-color:transparent}
+.logs-layout{display:grid;grid-template-columns:250px minmax(0,1fr);gap:12px;align-items:start}.sources{padding:9px;max-height:calc(100vh - 230px);overflow:auto}.sources h3{font-size:12px;color:var(--muted);margin:6px 8px 8px;text-transform:uppercase;letter-spacing:.06em}.sources button{display:block;width:100%;text-align:left;border:1px solid transparent;background:transparent;color:var(--text);border-radius:9px;padding:8px 9px;margin-bottom:3px}.sources button:hover{background:var(--panel2)}.sources button.on{background:var(--infobg);border-color:color-mix(in srgb,var(--brand) 35%,var(--line))}.sourcename{font-family:var(--mono);font-size:11.5px;word-break:break-all}.sources .sub{font-size:11px;margin-top:2px}.source-stats{font-size:11.5px;color:var(--muted);padding:10px 8px 4px;border-top:1px solid var(--line);margin-top:8px;line-height:1.65}
+.logviewer{min-width:0}.logtools{gap:7px}.logtools input[type=search]{flex:1;min-width:130px}.logtools select{padding:7px 6px}.check{display:inline-flex;align-items:center;gap:5px;font-size:12px;color:var(--muted);white-space:nowrap}.logbox{margin:0;border-radius:11px;overflow:auto;background:#0b1320;color:#dce7f5;font:12px/1.65 var(--mono);max-height:calc(100vh - 310px);min-height:280px;padding:0;border:1px solid #23334b}body[data-theme=light] .logbox{background:#101a2c;color:#dce7f5}.logbox.wrap .log-line{min-width:0}.logbox.wrap code{white-space:pre-wrap;overflow-wrap:anywhere}.log-line{display:flex;align-items:flex-start;gap:8px;padding:1px 10px;border-left:3px solid transparent;min-width:max-content}.log-line:hover{background:rgba(255,255,255,.055)}.log-line .ln{flex:0 0 34px;text-align:right;color:#657993;user-select:none;font-size:11px}.log-line .lv{flex:0 0 auto;margin-top:2px;font-size:10px;line-height:1.45;padding:1px 5px;border-radius:4px;background:#23344c;color:#a9bfda;font-weight:700}.log-line code{white-space:pre;font:inherit;color:inherit;flex:1}.log-line.error{border-left-color:#fb7185;background:rgba(244,63,94,.11)}.log-line.error .lv{background:#7f1d2d;color:#ffd5da}.log-line.error code{color:#ffc5ce}.log-line.warn{border-left-color:#fbbf24;background:rgba(245,158,11,.08)}.log-line.warn .lv{background:#604210;color:#ffe29a}.log-line.warn code{color:#ffe6ad}.log-line.info .lv{background:#183a5f;color:#93c5fd}.log-line.debug{opacity:.7}.log-empty{padding:20px;color:#94a3b8}
+.files-wrap{min-width:0}.crumb{display:flex;align-items:center;flex-wrap:wrap;gap:5px;margin-bottom:10px}.crumb .btn{font-size:12px;padding:4px 9px}.preview{margin-top:12px;background:var(--panel2);border:1px solid var(--line);border-radius:11px;overflow:hidden}.preview-head{display:flex;gap:10px;flex-wrap:wrap;align-items:center;padding:9px 12px;border-bottom:1px solid var(--line)}.preview pre{margin:0;padding:13px;max-height:45vh;overflow:auto;font:12px/1.6 var(--mono);white-space:pre-wrap;overflow-wrap:anywhere}
+.settings-root{display:block;width:100%}
+.log-overview{max-width:1400px;margin:0 auto 14px;padding:16px 18px;background:linear-gradient(135deg,color-mix(in srgb,var(--brand) 8%,var(--panel)),var(--panel) 62%);box-shadow:none}
+.log-overview-top{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.log-overview h2{font-size:15px;margin:0}
+.log-overview .ov-main{display:flex;align-items:baseline;gap:8px;flex-wrap:wrap;margin-top:8px}
+.log-overview .ov-used{font-size:25px;font-weight:780;letter-spacing:-.02em;font-variant-numeric:tabular-nums}
+.log-overview .ov-total{color:var(--muted);font-size:13px}
+.log-overview .ov-facts{display:flex;gap:6px 16px;flex-wrap:wrap;margin-top:6px;color:var(--muted);font-size:12.5px}
+.usage-bar{height:8px;border-radius:999px;background:color-mix(in srgb,var(--line) 70%,transparent);overflow:hidden;margin:11px 0 9px}
+.usage-bar>i{display:block;height:100%;border-radius:inherit;background:linear-gradient(90deg,var(--brand),var(--brand2));transition:width .25s ease}
+.usage-bar.warn>i{background:linear-gradient(90deg,#f59e0b,#f97316)}
+.usage-bar.bad>i{background:linear-gradient(90deg,#ef4444,#b91c1c)}
+.log-cards{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;align-items:start;max-width:1400px;margin:0 auto}
+.log-card{display:flex;flex-direction:column;min-width:0;padding:17px 18px;border-radius:15px;box-shadow:0 5px 18px rgba(25,45,80,.055)}
+.log-card-head{display:flex;gap:11px;align-items:flex-start;padding-bottom:11px;border-bottom:1px solid var(--line)}
+.log-glyph{width:34px;height:34px;flex:0 0 34px;border-radius:10px;display:grid;place-items:center;font-weight:760;font-size:13px;color:var(--info);background:var(--infobg)}
+.log-glyph.diag{color:var(--warn);background:var(--warnbg)}
+.log-glyph.audit{color:var(--ok);background:var(--okbg)}
+.log-glyph.pref{color:var(--brand);background:color-mix(in srgb,var(--brand) 13%,var(--panel))}
+.log-card-head h3{font-size:15px;line-height:1.4;margin:0 0 2px}
+.log-card-head .desc{font-size:12px;line-height:1.6;color:var(--muted);margin:0}
+.log-fields{margin-top:3px}
+.field{display:grid;grid-template-columns:minmax(0,1fr) 138px;gap:14px;align-items:center;margin:0;padding:11px 0;border-bottom:1px dashed var(--line)}
+.field:last-child{border-bottom:0;padding-bottom:3px}
+.field label{font-size:13px;font-weight:620;line-height:1.45}
+.field small{display:block;color:var(--muted);font-weight:400;font-size:11.5px;line-height:1.55;margin-top:2px}
+.input-unit{display:flex;align-items:center;min-width:0;background:var(--panel2);border:1px solid var(--line);border-radius:10px;padding-right:10px;transition:border-color .15s,box-shadow .15s}
+.input-unit:focus-within{border-color:var(--brand);box-shadow:0 0 0 3px color-mix(in srgb,var(--brand) 16%,transparent)}
+.input-unit input{width:100%;min-width:0;border:0;border-radius:10px;background:transparent;padding:8px 9px 8px 10px;text-align:right;font-weight:680;font-variant-numeric:tabular-nums;box-shadow:none!important}
+.input-unit span{font-size:11.5px;color:var(--muted);flex:none;min-width:24px;text-align:right}
+.rule-preview{margin-top:12px;background:color-mix(in srgb,var(--brand) 7%,var(--panel));border:1px solid color-mix(in srgb,var(--brand) 18%,var(--line));border-radius:10px;padding:10px 12px;color:var(--text);font-size:12px;line-height:1.7}
+.rule-preview b{color:var(--info);font-weight:680}
+.usage-block{margin-top:12px}
+.usage-head{display:flex;align-items:center;gap:7px;flex-wrap:wrap;font-size:12px;color:var(--muted)}
+.usage-head b{color:var(--text);font-size:13px;font-variant-numeric:tabular-nums}
+.usage-files{margin-top:7px;border:1px solid var(--line);border-radius:10px;background:var(--panel2);max-height:200px;overflow:auto;overscroll-behavior:contain}
+.usage-row{display:grid;grid-template-columns:minmax(0,1fr) auto auto;gap:8px;align-items:center;padding:8px 10px;border-bottom:1px solid color-mix(in srgb,var(--line) 70%,transparent);font-size:12px;margin:0;border-radius:0;background:transparent}
+.usage-row:last-child{border-bottom:0}
+.usage-row:hover{background:color-mix(in srgb,var(--brand) 5%,var(--panel2))}
+.usage-row .name{min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:11.5px}
+.usage-row .pill{padding:2px 7px;font-size:10.5px}
+.usage-row .num{color:var(--muted);font-size:11.5px;min-width:56px;text-align:right}
+.usage-empty{padding:13px;text-align:center;color:var(--muted);font-size:12px}
+.log-card-foot{display:flex;justify-content:flex-end;gap:8px;margin-top:12px;padding-top:11px;border-top:1px solid var(--line)}
+.global-block{margin-top:5px}.global-block+.global-block{margin-top:15px;padding-top:14px;border-top:1px solid var(--line)}
+.global-block-title{font-size:13px;font-weight:680;margin-bottom:2px}
+.global-block .field{border-bottom:0;padding:9px 0 2px}
+.diag-option{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-top:11px}
+.diag-check{display:inline-flex;gap:7px;align-items:center;font-size:13px;font-weight:580;cursor:pointer}
+.diag-check input{width:16px;height:16px;accent-color:var(--brand)}
+.diag-option select{flex:1 1 140px;min-width:120px}
+#diagRule{margin-top:10px}
+.log-actionbar{position:sticky;bottom:8px;z-index:12;max-width:1400px;margin:14px auto 0;padding:12px 16px;display:flex;align-items:center;gap:12px;flex-wrap:wrap;background:color-mix(in srgb,var(--panel) 94%,transparent);backdrop-filter:blur(10px);border-radius:14px;box-shadow:0 8px 26px rgba(20,38,66,.16)}
+.action-copy{flex:1 1 230px;min-width:0}.action-copy b{display:block;font-size:12.5px}.action-copy .hint{font-size:11px;margin-top:1px;display:block}
+.action-buttons{display:flex;align-items:center;gap:7px;flex-wrap:wrap}
+.action-sep{width:1px;height:22px;background:var(--line);margin:0 3px}
+.modal-mask{position:fixed;inset:0;background:rgba(5,12,24,.58);display:none;align-items:center;justify-content:center;padding:16px;z-index:50}.modal-mask.on{display:flex}.modal{background:var(--panel);border:1px solid var(--line);border-radius:15px;box-shadow:0 24px 70px rgba(0,0,0,.35);width:min(760px,100%);max-height:86vh;display:flex;flex-direction:column;overflow:hidden}.modal-head{padding:13px 16px;display:flex;align-items:center;gap:8px;border-bottom:1px solid var(--line)}.modal-head b{flex:1;font-size:15px}.modal-body{padding:12px 16px;overflow:auto}.event{display:flex;gap:10px;padding:9px 0;border-bottom:1px solid var(--line)}.event:last-child{border-bottom:0}.event-time{width:70px;color:var(--muted);font:11px/1.5 var(--mono);flex:none;padding-top:2px}.event-dot{width:8px;height:8px;border-radius:50%;background:var(--info);margin-top:5px;flex:none}.event.warn .event-dot{background:var(--warn)}.event.error .event-dot{background:var(--bad)}.event-main{flex:1;min-width:0}.event-stage{font-size:11px;color:var(--muted)}.event-msg{overflow-wrap:anywhere}
+.toast{position:fixed;right:16px;bottom:16px;background:#16263c;color:#fff;padding:10px 14px;border-radius:10px;box-shadow:0 10px 32px rgba(0,0,0,.3);max-width:min(420px,calc(100vw - 32px));display:none;z-index:80}.toast.on{display:block}.toast.bad{background:#991b1b}.empty{padding:24px;text-align:center;color:var(--muted)}
+@media(max-width:760px){main{padding:12px 10px 20px}.top{padding:10px 12px}.cards{grid-template-columns:repeat(2,minmax(0,1fr))}.logs-layout{grid-template-columns:1fr}.sources{max-height:190px}.logbox{max-height:62vh}.toolbar input[type=search]{flex-basis:100%}.log-cards{grid-template-columns:1fr}.log-overview{margin-bottom:12px}.field{grid-template-columns:minmax(0,1fr) 124px;gap:10px}.log-actionbar{position:static}.action-sep{display:none}.card{padding:13px}.roomname{max-width:160px}.log-line{padding:1px 7px}}
+@media(min-width:1500px){.log-overview,.log-cards,.log-actionbar{max-width:1400px}}@media(max-width:980px){.log-cards{grid-template-columns:1fr}}@media(max-width:480px){.field{grid-template-columns:1fr;gap:5px}.input-unit{max-width:180px}.usage-row{grid-template-columns:minmax(0,1fr) auto}.usage-row .pill{display:none}.log-actionbar{padding:11px 12px}.action-buttons{width:100%}}
+.detail-head{padding:3px 2px 8px}.detail-head>div:first-child{display:flex;gap:9px;align-items:center;flex-wrap:wrap;font-size:16px}.detail-facts{display:flex;gap:6px 15px;flex-wrap:wrap;color:var(--muted);font-size:12px;margin-top:8px}.detail-head .banner{margin:9px 0 0}.detail-section{margin-top:15px}.detail-section h4{font-size:13px;margin:0 0 7px}.tl-scroll{overflow-x:auto;padding-bottom:7px}.tl-track{display:flex;align-items:flex-start;gap:0;min-width:min-content;padding:7px 3px}.tl-track-title{font-size:12px;color:var(--muted);margin-bottom:2px}.tl-node{position:relative;flex:0 0 176px;padding-top:4px}.tl-time{font:10.5px var(--mono);color:var(--muted);margin-bottom:7px}.tl-dot{width:11px;height:11px;border-radius:50%;background:var(--brand);box-shadow:0 0 0 3px color-mix(in srgb,var(--brand) 18%,transparent);margin-bottom:8px}.tl-node::after{content:"";position:absolute;top:31px;left:13px;right:-5px;height:2px;background:var(--line)}.tl-node:last-child::after{display:none}.tl-node.error .tl-dot{background:var(--bad);box-shadow:0 0 0 3px var(--badbg)}.tl-node.warn .tl-dot{background:var(--warn);box-shadow:0 0 0 3px var(--warnbg)}.tl-node.ok .tl-dot{background:var(--ok);box-shadow:0 0 0 3px var(--okbg)}.tl-card{border:1px solid var(--line);background:var(--panel2);border-radius:9px;padding:7px 8px;margin-right:12px;max-width:164px;display:flex;flex-direction:column;gap:2px;font-size:11.5px}.tl-card b{font-size:12px}.tl-card span{color:var(--muted);overflow-wrap:anywhere}.tl-node.error .tl-card{border-color:var(--bad);background:var(--badbg)}.tl-node.warn .tl-card{border-color:var(--warn);background:var(--warnbg)}.seg-list{display:flex;flex-direction:column;gap:8px}.seg-row{border:1px solid var(--line);background:var(--panel2);border-radius:10px;padding:10px 12px}.seg-title{display:flex;gap:10px;align-items:baseline;flex-wrap:wrap}.seg-title span{font-size:11.5px;color:var(--muted)}.seg-badges{display:flex;gap:6px;flex-wrap:wrap;margin:7px 0}.seg-pipe{display:flex;gap:6px;flex-wrap:wrap;font-size:11px;color:var(--muted)}.seg-pipe span{background:var(--panel);border:1px solid var(--line);border-radius:6px;padding:2px 6px}.seg-note{font-size:11.5px;color:var(--muted);margin-top:6px;overflow-wrap:anywhere}#eventMask .modal{width:min(1080px,100%)}</style><style>
+/* ---- 日志查看增强 ---- */
+.sources .src-group{margin-top:2px}.sources .src-group+.src-group{margin-top:10px;padding-top:8px;border-top:1px solid var(--line)}
+.sources .src-group-title{font-size:11.5px;font-weight:700;color:var(--muted);letter-spacing:.04em;margin:4px 6px 6px;display:flex;align-items:center;gap:6px;text-transform:none}
+.sources .src-group-title .n{font-weight:500;opacity:.8;font-size:10.5px}
+.sources .src-item{display:block;width:100%;text-align:left;border:1px solid transparent;background:transparent;color:var(--text);border-radius:9px;padding:7px 8px;margin-bottom:3px}
+.sources .src-item:hover{background:var(--panel2)}
+.sources .src-item.on{background:var(--infobg);border-color:color-mix(in srgb,var(--brand) 35%,var(--line))}
+.src-top{display:flex;align-items:center;gap:6px;min-width:0}
+.src-name{font-family:var(--mono);font-size:11.5px;word-break:break-all;font-weight:600;min-width:0;line-height:1.45}
+.src-taskname{font-weight:650;font-size:12.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;line-height:1.45}
+.src-meta{font-size:11px;color:var(--muted);margin-top:2px;line-height:1.5;overflow-wrap:anywhere}
+.sources .src-files{display:flex;flex-wrap:wrap;gap:4px;padding:2px 5px 8px 6px}
+.sources .src-file{display:inline-flex;align-items:center;width:auto;border:1px solid var(--line);background:var(--panel);color:var(--muted);border-radius:7px;padding:2px 7px;margin:0;font:10.5px/1.6 var(--mono);cursor:pointer;white-space:nowrap}
+.sources .src-file:hover{border-color:var(--brand);color:var(--text);background:var(--panel)}
+.sources .src-file.on{background:var(--brand);border-color:var(--brand);color:#fff}
+.logtools{gap:7px;align-items:center}
+.log-toolbar .btn{padding:6px 10px}
+.log-findbar{background:var(--panel2);border:1px solid var(--line);border-radius:11px;padding:7px 9px;margin-bottom:7px}
+.log-findbar input[type=search]{flex:1;min-width:180px;background:var(--panel)}
+.log-filterbar{margin-bottom:7px}
+.lv-ctl{display:inline-flex;gap:5px;flex-wrap:wrap;align-items:center}
+.lv-ctl .btn{padding:4px 9px;font-size:12px}
+.lv-ctl .btn b{font-variant-numeric:tabular-nums;font-weight:700;margin-left:2px;opacity:.9}
+.lv-ctl .btn.on{background:var(--brand);border-color:var(--brand);color:#fff}
+.log-statusline{margin:2px 0 0;gap:8px}
+.log-rangehint{padding:3px 2px 7px;font-variant-numeric:tabular-nums;color:var(--muted)}
+.log-stage{position:relative}
+.log-newbtn{position:absolute;right:16px;bottom:14px;z-index:5;border:1px solid color-mix(in srgb,var(--brand) 55%,#fff);background:var(--brand);color:#fff;border-radius:999px;padding:7px 13px;font-size:12px;font-weight:650;box-shadow:0 8px 22px rgba(0,0,0,.32)}
+.log-newbtn:hover{filter:brightness(1.08)}
+.log-newbtn[hidden]{display:none}
+.log-notice{display:flex;align-items:center;gap:8px;flex-wrap:wrap;border:1px solid var(--line);background:var(--infobg);border-radius:10px;padding:8px 11px;margin-top:8px;font-size:12.5px;line-height:1.55}
+.log-notice[hidden]{display:none}
+.log-notice.warn{background:var(--warnbg);border-color:transparent}
+.log-notice.bad{background:var(--badbg);border-color:transparent}
+.log-notice.ok{background:var(--okbg);border-color:transparent}
+.log-legend{margin-top:8px;line-height:1.65;font-size:11.5px}
+.logbox mark.log-hit{background:#fde68a;color:#3b2600;border-radius:3px;padding:0 1px;box-shadow:0 0 0 1px rgba(0,0,0,.12)}
+.logbox mark.log-hit.cur{background:#fb923c;color:#1c0d00;box-shadow:0 0 0 2px #fff3c4}
+.logbox.wrap .log-line{min-width:0}
+.logbox.wrap code{white-space:pre-wrap;overflow-wrap:anywhere;word-break:break-word}
+.log-line.anom-cur{outline:1px solid #fbbf24;outline-offset:-1px}
+.log-line .ln{flex-basis:40px}
+/* ---- 任务详情：双轨时间线 + 分段流水线 ---- */
+#eventMask .modal{width:min(1180px,100%);max-height:90vh}
+.td-head{padding:4px 2px 6px}
+.td-title-row{display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:17px}
+.td-title-row>b{font-weight:750;line-height:1.4;overflow-wrap:anywhere}
+.td-facts{display:flex;gap:6px 16px;flex-wrap:wrap;color:var(--muted);font-size:12.5px;margin-top:8px;line-height:1.6}
+.td-facts b{color:var(--text);font-weight:600}
+.td-facts .mono{overflow-wrap:anywhere;word-break:break-all}
+.td-chips{display:flex;gap:6px;flex-wrap:wrap;margin-top:10px}
+.td-chip{display:inline-flex;align-items:baseline;gap:5px;border:1px solid var(--line);background:var(--panel2);border-radius:9px;padding:4px 9px;font-size:11.5px;color:var(--muted);line-height:1.5}
+.td-chip b{font-size:13px;color:var(--text);font-variant-numeric:tabular-nums}
+.td-chip.ok{background:var(--okbg);color:var(--ok);border-color:transparent}.td-chip.ok b{color:var(--ok)}
+.td-chip.warn{background:var(--warnbg);color:var(--warn);border-color:transparent}.td-chip.warn b{color:var(--warn)}
+.td-chip.bad{background:var(--badbg);color:var(--bad);border-color:transparent}.td-chip.bad b{color:var(--bad)}
+.td-banner{border:1px solid transparent;border-radius:10px;padding:8px 11px;margin-top:9px;font-size:12.5px;line-height:1.65}
+.td-banner.warn{background:var(--warnbg);color:var(--warn)}
+.td-banner.bad{background:var(--badbg);color:var(--bad)}
+.td-banner.info{background:var(--infobg);color:var(--info)}
+.td-section{margin-top:17px;min-width:0}
+.td-section-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px}
+.td-section-head h4{font-size:13.5px;margin:0}
+.td-section-head .hint{font-size:11.5px}
+.tlx-legend{display:flex;gap:6px 14px;flex-wrap:wrap;align-items:center;font-size:11.5px;color:var(--muted);margin:0 0 7px;line-height:1.6}
+.tlx-legend i{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:4px;background:var(--brand);vertical-align:middle}
+.tlx-legend i.ok{background:var(--ok)}.tlx-legend i.warn{background:var(--warn)}.tlx-legend i.error{background:var(--bad)}.tlx-legend i.recon{background:var(--muted)}
+.tlx-scroll{overflow-x:auto;border:1px solid var(--line);border-radius:12px;background:var(--panel2);max-width:100%}
+.tlx-board{display:grid;width:100%;align-items:stretch}
+.tlx-corner{grid-column:1;grid-row:1;position:sticky;left:0;z-index:4;background:var(--panel);border-bottom:1px solid var(--line);border-right:1px solid var(--line);padding:8px 10px;font-size:11px;color:var(--muted);font-weight:650}
+.tlx-time{grid-row:1;background:var(--panel);border-bottom:1px solid var(--line);border-right:1px dashed var(--line);padding:7px 8px;font:10.5px/1.5 var(--mono);color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.tlx-label{grid-column:1;position:sticky;left:0;z-index:4;background:var(--panel);border-right:1px solid var(--line);border-bottom:1px solid var(--line);padding:10px 9px;display:flex;flex-direction:column;gap:3px;align-items:flex-start;min-width:0}
+.tlx-label b{font-size:12px;line-height:1.45;display:flex;align-items:center;gap:5px}
+.tlx-label b::before{content:"";width:8px;height:8px;border-radius:50%;background:var(--brand);flex:none}
+.tlx-label.app b::before{background:var(--brand2)}
+.tlx-label .hint{font-size:10.5px;line-height:1.45;color:var(--muted);font-weight:400}
+.tlx-cell{position:relative;border-right:1px dashed var(--line);border-bottom:1px solid var(--line);padding:10px 8px;min-width:0;min-height:112px;display:flex;flex-direction:column;gap:8px;background:color-mix(in srgb,var(--panel) 55%,transparent)}
+.tlx-cell.empty{color:var(--muted);font-size:11.5px;line-height:1.65;justify-content:center;align-items:flex-start;padding:14px 12px;background:transparent}
+.tlx-node{min-width:0}
+.tlx-card{display:flex;flex-direction:column;gap:3px;border:1px solid var(--line);background:var(--panel);border-radius:9px;padding:7px 8px;font-size:11.5px;line-height:1.5;text-align:left;color:var(--text);width:100%;max-width:100%;overflow-wrap:anywhere}
+button.tlx-card{cursor:pointer;font-family:inherit}
+button.tlx-card:hover{border-color:var(--brand);box-shadow:0 0 0 2px color-mix(in srgb,var(--brand) 16%,transparent)}
+.tlx-card b{font-size:12px;font-weight:680;display:flex;align-items:center;gap:5px;flex-wrap:wrap;line-height:1.5}
+.tlx-card .tlx-msg{color:var(--muted);overflow-wrap:anywhere;white-space:pre-wrap}
+.tlx-card .tlx-note{font-size:10.5px;color:var(--muted);overflow-wrap:anywhere;line-height:1.5}
+.tlx-tag{display:inline-flex;align-items:center;border-radius:999px;padding:1px 6px;font-size:10px;font-weight:650;background:var(--panel2);color:var(--muted);border:1px solid var(--line);white-space:nowrap;line-height:1.55}
+.tlx-tag.error{background:var(--badbg);color:var(--bad);border-color:transparent}
+.tlx-tag.warn{background:var(--warnbg);color:var(--warn);border-color:transparent}
+.tlx-tag.ok{background:var(--okbg);color:var(--ok);border-color:transparent}
+.tlx-tag.info{background:var(--infobg);color:var(--info);border-color:transparent}
+.tlx-node.warn .tlx-card{border-color:color-mix(in srgb,var(--warn) 55%,var(--line));background:color-mix(in srgb,var(--warnbg) 60%,var(--panel))}
+.tlx-node.error .tlx-card{border-color:color-mix(in srgb,var(--bad) 55%,var(--line));background:color-mix(in srgb,var(--badbg) 65%,var(--panel))}
+.tlx-node.reconstructed .tlx-card{border-style:dashed;background:var(--panel2)}
+.tlx-card.sel{border-color:var(--brand);box-shadow:0 0 0 2px color-mix(in srgb,var(--brand) 30%,transparent);background:color-mix(in srgb,var(--infobg) 70%,var(--panel))}
+.tlx-seglinks{display:flex;flex-wrap:wrap;gap:4px;margin-top:3px}
+.seg-link{display:inline-flex;align-items:center;gap:3px;border:1px solid color-mix(in srgb,var(--brand) 35%,var(--line));background:var(--panel);color:var(--brand);border-radius:6px;padding:1px 6px;font:10.5px/1.6 var(--mono);font-weight:650;cursor:pointer}
+.seg-link:hover{background:var(--brand);color:#fff}
+.seg-link.sel{background:var(--brand);color:#fff}
+.px-legend{display:flex;gap:6px 14px;flex-wrap:wrap;font-size:11.5px;color:var(--muted);margin:0 0 8px;line-height:1.6}
+.px-legend i{display:inline-block;width:9px;height:9px;border-radius:3px;margin-right:4px;background:var(--ok);vertical-align:middle}
+.px-legend i.warn{background:var(--warn)}.px-legend i.bad{background:var(--bad)}.px-legend i.pending{background:var(--info)}.px-legend i.unknown{background:var(--muted)}.px-legend i.skip{background:var(--line)}
+.segc{border:1px solid var(--line);background:var(--panel2);border-radius:11px;padding:11px 12px;cursor:pointer;transition:border-color .15s,box-shadow .15s;margin-bottom:8px}
+.segc:hover{border-color:color-mix(in srgb,var(--brand) 40%,var(--line))}
+.segc.sel{border-color:var(--brand);box-shadow:0 0 0 2px color-mix(in srgb,var(--brand) 20%,transparent);background:color-mix(in srgb,var(--infobg) 45%,var(--panel))}
+.segc-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.segc-head b{font-size:13px}
+.segc-head .hint{font-size:11.5px}
+.segc-badges{display:flex;gap:6px;flex-wrap:wrap;margin:7px 0 8px}
+.segc-pipe{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:6px}
+.px-step{border:1px solid var(--line);border-radius:9px;padding:6px 7px;background:var(--panel);min-width:0;display:flex;flex-direction:column;gap:2px}
+.px-step .px-name{font-size:10.5px;color:var(--muted);font-weight:650;letter-spacing:.02em;line-height:1.45}
+.px-step .px-state{font-size:11.5px;font-weight:680;line-height:1.45;overflow-wrap:anywhere}
+.px-step .px-detail{font-size:10.5px;color:var(--muted);line-height:1.45;overflow-wrap:anywhere}
+.px-step.ok{border-color:color-mix(in srgb,var(--ok) 45%,var(--line));background:color-mix(in srgb,var(--okbg) 70%,var(--panel))}
+.px-step.ok .px-state{color:var(--ok)}
+.px-step.warn{border-color:color-mix(in srgb,var(--warn) 55%,var(--line));background:color-mix(in srgb,var(--warnbg) 75%,var(--panel))}
+.px-step.warn .px-state{color:var(--warn)}
+.px-step.bad{border-color:color-mix(in srgb,var(--bad) 55%,var(--line));background:color-mix(in srgb,var(--badbg) 70%,var(--panel))}
+.px-step.bad .px-state{color:var(--bad)}
+.px-step.pending{border-color:color-mix(in srgb,var(--info) 35%,var(--line));background:color-mix(in srgb,var(--infobg) 65%,var(--panel))}
+.px-step.pending .px-state{color:var(--info)}
+.px-step.unknown{border-style:dashed;background:var(--panel)}
+.px-step.unknown .px-state{color:var(--muted)}
+.px-step.skip{background:var(--panel2);border-style:dashed;opacity:.92}
+.px-step.skip .px-state{color:var(--muted)}
+.px-step.inferred .px-name::after{content:" · 推断";font-weight:500;color:var(--muted);opacity:.9}
+.segc-kv{display:grid;grid-template-columns:96px minmax(0,1fr);gap:4px 10px;margin:10px 0 0;font-size:11.5px;line-height:1.65}
+.segc-kv dt{color:var(--muted);white-space:nowrap}
+.segc-kv dd{margin:0;min-width:0;overflow-wrap:anywhere}
+.segc-kv .mono{font-size:11px;overflow-wrap:anywhere;word-break:break-all}
+.segc-kv .pxok{color:var(--ok);font-weight:600}.segc-kv .pxbad{color:var(--bad);font-weight:600}.segc-kv .pxwarn{color:var(--warn);font-weight:600}
+.segc-err{color:var(--bad)}
+.segc-path{padding:2px 5px;border-radius:5px;background:var(--panel);border:1px solid var(--line)}
+#segSelectedInfo.on{color:var(--brand);font-weight:600}
+.src-meta.mono{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;overflow-wrap:normal;word-break:normal}
+.log-notice{margin-top:0;margin-bottom:8px}
+@media(min-width:761px){.log-stage .logbox{max-height:calc(100vh - 440px);min-height:240px}}
+@media(max-width:760px){.segc-pipe{grid-template-columns:repeat(2,minmax(0,1fr))}.segc-kv{grid-template-columns:1fr;gap:1px}.segc-kv dt{margin-top:4px}.lv-ctl{width:100%}.log-findbar input[type=search]{flex-basis:100%}}
+/* 日志设置：桌面双列同一行等高，文件明细区统一高度并在卡片内滚动，底部按钮对齐。 */
+@media(min-width:981px){
+  .log-cards{align-items:stretch}
+  .usage-block{display:flex;flex-direction:column;flex:1 1 auto;margin-bottom:12px}
+  .usage-files{flex:1 1 200px;height:200px;min-height:200px;max-height:200px}
+  .usage-empty{display:flex;align-items:center;justify-content:center;height:100%}
+  .log-card-foot{margin-top:auto}
+}
+</style></head><body data-theme="light">
+<header class="top"><div class="logo">A</div><div class="brand"><div class="title">Agent 控制台</div><div class="sub"><span id="dot" class="dot"></span><span id="ver">正在连接 Agent…</span></div></div><button class="btn" id="refresh">刷新</button></header>
+<nav class="tabs" aria-label="面板导航"><button data-tab="tasks" class="on">运行任务</button><button data-tab="logs">详细日志</button><button data-tab="files">文件浏览</button><button data-tab="settings">日志设置</button></nav>
+<main>
+ <section class="pane on" id="pane-tasks"><div class="cards" id="taskCards"></div><div id="diagBanner"></div><div class="card"><div class="panel-title"><h2>任务列表</h2><span class="hint" id="taskHint">每 2 秒自动刷新 · 只读</span><span class="fill"></span><input id="taskSearch" type="search" placeholder="搜索直播间 / 任务号 / 平台" aria-label="搜索任务"><select id="taskFilter" aria-label="任务筛选"><option value="all">全部状态</option><option value="active">仅活动</option><option value="error">仅异常</option><option value="ended">已结束</option></select></div><div class="roll" id="taskTable"></div></div></section>
+ <section class="pane" id="pane-logs"><div class="logs-layout"><aside class="card sources" aria-label="日志来源"><h3>日志来源</h3><div id="logList"><div class="log-empty" style="padding:12px;color:var(--muted);font-size:12px">正在加载日志来源…</div></div><div class="source-stats" id="sStats"></div></aside><div class="logviewer">
+  <div class="toolbar logtools log-toolbar">
+   <select id="logLines" aria-label="读取行数"><option value="200">200 行</option><option value="500" selected>500 行</option><option value="1000">1000 行</option><option value="2000">2000 行</option></select>
+   <select id="logRefresh" aria-label="日志自动刷新间隔" title="自动刷新只作用于“当前文件”；连续历史模式保持稳定快照"><option value="2000" selected>每 2 秒刷新</option><option value="5000">每 5 秒刷新</option><option value="10000">每 10 秒刷新</option><option value="0">暂停自动刷新</option></select>
+   <label class="check" title="按时间顺序读取该来源的全部历史归档与当前文件；保持稳定快照，不自动追更或拼接"><input type="checkbox" id="logCombined">连续查看全部轮转文件</label>
+   <label class="check"><input type="checkbox" id="logWrap">自动换行</label>
+   <button class="btn primary" id="logLoad" type="button">查看</button>
+   <button class="btn" id="logTop" type="button">顶部</button>
+   <button class="btn" id="logBottom" type="button">最新</button>
+   <button class="btn" id="logCopy" type="button" title="复制当前级别筛选后的全部显示行（真实换行，内容已由后端脱敏）">复制筛选结果</button>
+  </div>
+  <div class="toolbar logtools log-findbar">
+   <input id="logSearch" type="search" placeholder="关键词高亮（Enter 下一处 / Shift+Enter 上一处）" aria-label="关键词高亮">
+   <button class="btn sm" id="logHitPrev" type="button" title="上一个匹配">↑ 上一个</button>
+   <button class="btn sm" id="logHitNext" type="button" title="下一个匹配">↓ 下一个</button>
+   <span class="hint" id="logMatchInfo" aria-live="polite">未输入关键词</span>
+  </div>
+  <div class="toolbar logtools log-filterbar" id="logFilterBar">
+   <span class="hint">级别筛选（当前读取范围）</span>
+   <div class="lv-ctl" role="group" aria-label="日志级别快捷筛选">
+    <button class="btn sm on" type="button" data-log-level="all" id="logLvAll" aria-pressed="true">全部 <b id="cntAll">0</b></button>
+    <button class="btn sm" type="button" data-log-level="error" id="logLvError" aria-pressed="false">仅错误 <b id="cntError">0</b></button>
+    <button class="btn sm" type="button" data-log-level="warn" id="logLvWarn" aria-pressed="false">仅警告 <b id="cntWarn">0</b></button>
+    <button class="btn sm" type="button" data-log-level="abnormal" id="logLvAbnormal" aria-pressed="false">错误+警告 <b id="cntAbnormal">0</b></button>
+   </div>
+   <span class="fill"></span>
+   <span class="hint">异常定位</span>
+   <button class="btn sm" id="logAnomFirst" type="button">首个异常</button>
+   <button class="btn sm" id="logAnomPrev" type="button">上一个</button>
+   <button class="btn sm" id="logAnomNext" type="button">下一个</button>
+   <span class="hint" id="logAnomInfo">共 0 个异常</span>
+  </div>
+  <div class="panel-title log-statusline"><span class="hint" id="logMeta">请选择日志来源</span><span class="fill"></span><span class="hint" id="logPersistHint"></span></div>
+  <div class="hint log-rangehint" id="logCounts">当前读取范围：尚未加载</div>
+  <div class="log-notice" id="logNotice" role="status" hidden></div>
+  <div class="log-stage">
+   <div class="logbox" id="logBody" role="log" aria-live="off" tabindex="0"><div class="log-empty">正在加载日志来源…</div></div>
+   <button class="log-newbtn" id="logNew" type="button" hidden>新增 <span id="logNewCount">0</span> 条 · 回到底部 ↓</button>
+  </div>
+  <div class="hint log-legend">说明：原始行无级别字段时按内容推断着色/级别；错误、警告与异常计数、关键词匹配均只统计当前已读取范围（最近 <span id="logRangeN">500</span> 行），不是全文件统计。复制内容来自后端已脱敏文本并保留真实换行。</div>
+ </div></div></section>
+ <section class="pane" id="pane-files"><div class="card files-wrap"><div class="panel-title"><h2>只读文件浏览</h2><span class="hint" id="fileRoot">根目录 /opt/liverecsync · 敏感配置不显示内容</span></div><div class="crumb" id="crumb"></div><div class="roll" id="fileBody"></div><div class="preview" id="previewBox" style="display:none"><div class="preview-head" id="previewTitle"></div><pre id="previewBody"></pre></div></div></section>
+ <section class="pane" id="pane-settings"><div id="settingsStatus"></div><div id="settingsForm" class="settings-root"><div class="empty">正在加载日志策略…</div></div></section>
+</main>
+<div class="modal-mask" id="eventMask" role="dialog" aria-modal="true" aria-labelledby="eventTitle"><div class="modal"><div class="modal-head"><b id="eventTitle">任务时间线</b><button class="btn sm" id="eventClose">关闭</button></div><div class="modal-body" id="eventBody"></div></div></div><div class="toast" id="toast" role="status" aria-live="polite"></div>
+<script>
+const $=s=>document.querySelector(s),$$=s=>Array.from(document.querySelectorAll(s));
+const esc=v=>String(v==null?'':v).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const directApi=async(p,o)=>{const r=await fetch('../api/'+p,Object.assign({headers:{'Content-Type':'application/json'}},o||{}));const j=await r.json().catch(()=>({ok:false,error:'响应不是JSON'}));if(!r.ok||!j.ok)throw new Error(j.error||('HTTP '+r.status));return j};
+let bridgeSeq=0;const bridgePending=new Map();
+window.addEventListener('message',e=>{const d=e.data;if(!d||d.source!=='liverecsync-host'||d.type!=='agent-api-result')return;const p=bridgePending.get(d.id);if(!p)return;bridgePending.delete(d.id);if(d.ok)p.resolve(d.data);else p.reject(new Error(d.error||'Agent 请求失败'))});
+const api=(p,o)=>new Promise((resolve,reject)=>{if(window.parent===window)return directApi(p==='manifest'?'../manifest':p,o).then(resolve,reject);const id=++bridgeSeq;bridgePending.set(id,{resolve,reject});window.parent.postMessage({source:'liverecsync-agent-panel',type:'agent-api',id,path:p,method:(o&&o.method)||'GET',body:o&&o.body},'*')});
+function theme(t){document.body.dataset.theme=t==='dark'?'dark':'light'}window.addEventListener('message',e=>{if(e.data&&e.data.source==='liverecsync-host'&&e.data.type==='theme')theme(e.data.theme)});
+if(window.matchMedia&&window.matchMedia('(prefers-color-scheme: dark)').matches)theme('dark');
+function fmt(n){n=Number(n)||0;if(n<1024)return n+' B';if(n<1048576)return (n/1024).toFixed(n<10240?1:0)+' KiB';if(n<1073741824)return (n/1048576).toFixed(n<10485760?1:0)+' MiB';return (n/1073741824).toFixed(2)+' GiB'}
+function date(ts){if(!ts)return '—';const d=new Date(Number(ts)*1000);return isNaN(d)?'—':d.toLocaleString('zh-CN',{hour12:false,month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit'})}
+function dt(ts){if(!ts)return '—';const d=new Date(Number(ts)*1000);return isNaN(d)?'—':d.toLocaleString('zh-CN',{hour12:false,month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit'})}
+function dur(sec){sec=Math.max(0,Math.floor(Number(sec)||0));const d=Math.floor(sec/86400),h=Math.floor(sec%86400/3600),m=Math.floor(sec%3600/60),s=sec%60;if(d)return d+'天 '+h+' 小时';if(h)return h+' 小时 '+m+' 分';if(m)return m+' 分 '+s+' 秒';return s+' 秒'}
+function notify(m,bad){const t=$('#toast');t.textContent=m;t.className='toast on'+(bad?' bad':'');clearTimeout(t._h);t._h=setTimeout(()=>t.className='toast',bad?5500:3200)}
+const STATUS={starting:['启动中','info'],recording:['录制中','ok'],stopping:['正在停止','warn'],ended:['已结束','plain'],failed:['失败','bad']};
+const REASON={natural:'正常结束',room_disabled:'直播间已停用',room_disabled_or_deleted:'直播间停用或删除',disk_low:'磁盘空间不足',startup_timeout:'启动超时',ffmpeg_error:'FFmpeg 异常退出',forced_kill:'宽限期后强制终止',stopped:'已停止',user_stop:'用户停止',agent_restart:'Agent 重启中断',orphan_cleanup:'孤立任务清理',destroyed:'用户销毁',auto_expired:'到期自动清理',user_destroyed:'用户销毁',room_deleted:'直播间已删除',remote_disabled:'远程录制停用',natural_end:'正常结束'};
+const PLATFORM={douyin:'抖音',bilibili:'B站',bilibili_live:'B站',soop:'SOOP',pandatv:'PandaTV',twitch:'Twitch',youtube:'YouTube',custom:'自定义'};
+const stageText={created:'任务创建',ffmpeg_started:'FFmpeg 启动',segment_ready:'分段完成',segments_summary:'分段就绪（聚合）',stop_signal:'停止请求',disk_low:'磁盘不足',startup_timeout:'启动超时',finished:'任务结束',app_quarantine:'App 回报：隔离待确认',quarantine_released:'隔离源文件已释放',quarantined:'自动拉回失败 · 本地隔离',quarantine_notified:'已通知 Agent 保留源文件',quarantine_recovered:'隔离已恢复保存',quarantine_destroyed:'隔离已销毁',quarantine_expired:'隔离已到期处理',manual_recovery_started:'用户手动拉回开始',manual_recovery_saved:'手动拉回校验通过并另存',manual_recovery_failed:'手动拉回失败',destroyed:'远程销毁',expired:'到期销毁',pull_retry:'拉回重试（暂时失败）',pull_verified:'拉回并校验通过',ack_failed:'远端 ACK 失败（后台重试）',remote_ack:'远端删除已确认',segment_missing:'片段缺失 / 跳过',merge_failed:'MP4 合并失败',merged:'MP4 合并完成',session_completed:'远程会话完成',session_failed:'远程会话失败'};
+const LOG_LS_PREFIX='lr-agent-panel:';
+const LOG_LS_REFRESH=LOG_LS_PREFIX+'log-refresh-ms',LOG_LS_WRAP=LOG_LS_PREFIX+'log-wrap',LOG_LS_SOURCE=LOG_LS_PREFIX+'log-source';
+const LOG_REFRESH_CHOICES=[2000,5000,10000,0];
+let taskData={tasks:[]},taskFilter='all',taskQuery='',filesPath='',settingsMeta=null,storage=null,currentTab='tasks';
+let logSource='',logBase='',logSourcesRaw=[],logLogical=[],logData=null,logApplied=false,logLines=[],logSnap=null,logDerived=null,logMatches=[],logMatchLines=0,logHitIndex=-1,logAnomalies=[],logAnomCur=null,logPendingNew=0,logFilter='all',logKeyword='',logKeywordTimer=null,logNotice=null,logSnapStale=false,logRefreshMs=2000,logTimer=null,logBusy=false,logReqSeq=0,logStorageOk=true,logLastLoadAt=0;
+let hostLogPrefs=null,logPrefProxy=false,logPrefProxyPending=false,logPrefProxyApplied=false;
+function statusInfo(t){const s=STATUS[t.status]||[t.status||'未知','plain'];return {label:s[0],cls:s[1]}}
+function reasonLabel(r){if(!r)return '—';return REASON[r]||r}
+function roomCell(t){const name=t.display_name||t.anchor_name||'';const legacy=!name&&!t.platform&&!t.room_key;const sub=[PLATFORM[String(t.platform||'').toLowerCase()]||t.platform||'',t.room_key?('房间 '+t.room_key):''].filter(Boolean).join(' · ');return '<div class="roomname" title="'+esc(name||'未知直播间')+'">'+esc(name||(legacy?'旧版任务 · 未记录直播间':'未知直播间'))+'</div><div class="tasksub">'+esc(sub||(legacy?'旧版 Agent 未上报直播间信息':'—'))+'</div>'}
+function taskRows(){const q=taskQuery.trim().toLowerCase();return (taskData.tasks||[]).slice().sort((a,b)=>(b.started_at||0)-(a.started_at||0)).filter(t=>{if(taskFilter==='active'&&!['starting','recording','stopping'].includes(t.status))return false;if(taskFilter==='error'&&t.status!=='failed'&&!t.last_error)return false;if(taskFilter==='ended'&&!['ended','failed'].includes(t.status))return false;if(q&&![t.id,t.display_name,t.anchor_name,t.platform,t.room_key,t.last_error,t.stop_reason].join(' ').toLowerCase().includes(q))return false;return true})}
+function renderTasks(){const d=taskData;const m=d.metrics||{};const active=Number(d.active_tasks)||0;const abnormal=(d.tasks||[]).filter(t=>t.status==='failed'||t.last_error).length;$('#taskCards').innerHTML=[['活动任务',active+' / '+(d.max_recordings||'—')],['总任务记录',(d.tasks||[]).length],['异常任务',abnormal,abnormal?'bad':''],['CPU',Number(m.cpu_percent||0).toFixed(1)+' %'],['内存已用',fmt(m.mem_used_bytes)],['磁盘可用',fmt(m.disk_free_bytes)],['Agent 已运行',dur(d.uptime_secs)]].map(x=>'<div class="card"><div class="k">'+esc(x[0])+'</div><div class="v '+(x[2]||'')+'">'+esc(x[1])+'</div></div>').join('');
+ $('#diagBanner').innerHTML=d.diagnostic_level==='info'?'<div class="banner warn"><b>临时 info 诊断模式进行中</b>：剩余约 '+esc(dur(d.diagnostic_remaining_secs))+'。仅此后新启动的 FFmpeg 使用 info 级别，日志量会增加并仍受滚动/预算约束。</div>':'';
+ const rows=taskRows();$('#taskHint').textContent='显示 '+rows.length+' / '+(d.tasks||[]).length+' 条 · 每 2 秒自动刷新 · 只读';
+ $('#taskTable').innerHTML=rows.length?'<table><thead><tr><th>直播间 / 平台</th><th>任务号</th><th>状态</th><th>开始时间</th><th>结束时间</th><th>耗时</th><th>分段</th><th>占用 / 当前增长</th><th>错误 / 停止原因</th><th>操作</th></tr></thead><tbody>'+rows.map(t=>{const st=statusInfo(t);const end=t.ended_at||( ['starting','recording','stopping'].includes(t.status)?Math.floor(Date.now()/1000):0);const reason=reasonLabel(t.stop_reason);const action='data-log-task="'+esc(t.id)+'" data-ev-task="'+esc(t.id)+'"';return '<tr><td>'+roomCell(t)+'</td><td><div class="mono taskid" title="'+esc(t.id)+'">'+esc(String(t.id).slice(0,12))+(String(t.id).length>12?'…':'')+'</div><div class="tasksub">PID '+(t.pid?esc(t.pid):'—')+'</div></td><td><span class="pill '+st.cls+'">'+esc(st.label)+'</span></td><td class="num">'+esc(dt(t.started_at))+'</td><td class="num">'+(t.ended_at?esc(dt(t.ended_at)):'<span class="muted">进行中</span>')+'</td><td class="num">'+(end?esc(dur(end-t.started_at)):'—')+'</td><td><b>'+esc(t.segment_count||0)+'</b><div class="tasksub">'+(t.disk_parts||0)+' 个 TS</div></td><td class="num">'+fmt(t.task_dir_bytes)+'<div class="tasksub">当前分段 '+fmt(t.current_part_bytes)+'</div></td><td class="errorcell">'+(t.last_error?'<div class="errtext" title="'+esc(t.last_error)+'">'+esc(t.last_error)+'</div>':'')+'<div class="reason">原因：'+esc(reason)+'</div></td><td><div class="actions"><button class="btn sm ghost" '+action+' data-act="log">查看日志</button><button class="btn sm ghost" '+action+' data-act="events">时间线</button></div></td></tr>'}).join('')+'</tbody></table>':'<div class="empty">'+(taskData.tasks.length?'没有符合筛选条件的任务':'暂无任务记录')+'</div>';
+}
+async function loadTasks(){try{const d=await api('tasks');taskData=d;$('#dot').className='dot';$('#ver').textContent='Agent '+d.agent_version+' · 面板协议 1';renderTasks()}catch(e){$('#dot').className='dot bad';$('#ver').textContent='连接中断：'+e.message;notify('任务刷新失败：'+e.message,true)}}
+/* ===================== 日志查看：来源分组 / 稳定增量跟随 / 高亮与筛选 / 复制 / 持久化 ===================== */
+function levelJs(s){const l=String(s==null?'':s).toLowerCase();const e=[' error','error:','error]','failed','failure','fatal','panic','invalid data','connection refused','no such host','timed out','broken pipe','cannot open','could not','无法','失败','错误'];const w=['warn','deprecated','non-monotonic','discontinuity','corrupt','missing','reconnect','slow','overrun','dropped','警告'];if(e.some(x=>l.includes(x))||l.startsWith('error'))return 'error';if(w.some(x=>l.includes(x)))return 'warn';if(l.includes('debug')||l.includes('trace'))return 'debug';return 'info'}
+function logStorageHint(){const el=$('#logPersistHint');if(!el)return;el.textContent=logPrefProxy?(logPrefProxyApplied?'刷新间隔/自动换行/上次来源已由 App 代为保存在本机（按主机分别记忆）':'正在从 App 读取已保存的日志偏好…'):(logStorageOk?'':'本地存储不可用（沙箱不透明源或浏览器禁用）：刷新间隔/自动换行/上次来源仅本次会话有效')}
+function lsGet(key){try{return window.localStorage.getItem(key)}catch(e){return hostLogPrefs&&typeof hostLogPrefs[key]==='string'?hostLogPrefs[key]:null}}
+function lsSet(key,val){try{window.localStorage.setItem(key,String(val));return true}catch(e){if(window.parent!==window){try{window.parent.postMessage({source:'liverecsync-agent-panel',type:'agent-pref-set',key:String(key),value:String(val)},'*');logPrefProxy=true;logStorageOk=true;if(!logPrefProxyApplied)logPrefProxyPending=true;logStorageHint();return true}catch(_){}}logStorageOk=false;logStorageHint();return false}}
+function applyHostLogPrefs(){
+ if(!hostLogPrefs)return;
+ const rr=hostLogPrefs[LOG_LS_REFRESH];if(rr!=null&&LOG_REFRESH_CHOICES.includes(Number(rr))){logRefreshMs=Number(rr);const sel=$('#logRefresh');if(sel)sel.value=String(logRefreshMs);syncLogTimer()}
+ const w=hostLogPrefs[LOG_LS_WRAP];if(w!=null){const on=w==='1'||w==='true',cb=$('#logWrap'),box=$('#logBody');if(cb)cb.checked=on;if(box)box.classList.toggle('wrap',on)}
+ const src=hostLogPrefs[LOG_LS_SOURCE];if(src){logBase=String(src);if(currentTab==='logs'&&logLogical.length){const before=logSource;chooseLogSelection();renderLogList();if(logSource!==before||!logApplied){resetLogTargetState();loadLog({mode:'manual'})}}}
+}
+function initLogPrefs(){
+ let available=true;
+ try{window.localStorage.setItem(LOG_LS_PREFIX+'probe','1');window.localStorage.removeItem(LOG_LS_PREFIX+'probe')}catch(e){available=false}
+ logStorageOk=available;
+ if(available){
+  const raw=lsGet(LOG_LS_REFRESH); if(raw!=null&&LOG_REFRESH_CHOICES.includes(Number(raw)))logRefreshMs=Number(raw);
+  const w=lsGet(LOG_LS_WRAP); const on=w==='1'||w==='true'; const cb=$('#logWrap'); if(cb)cb.checked=on; const box=$('#logBody'); if(box)box.classList.toggle('wrap',on);
+  const src=lsGet(LOG_LS_SOURCE); if(src)logBase=String(src);
+ }else if(window.parent!==window){
+  logPrefProxy=true;logPrefProxyPending=true;logStorageOk=true;
+  try{window.parent.postMessage({source:'liverecsync-agent-panel',type:'agent-pref-get'},'*')}catch(_){}
+  setTimeout(()=>{if(!logPrefProxyApplied){logPrefProxyPending=false;logPrefProxy=false;logStorageOk=false;logStorageHint()}},1500);
+ }
+ const sel=$('#logRefresh'); if(sel)sel.value=String(logRefreshMs);
+ logStorageHint();
+}
+window.addEventListener('message',e=>{if(window.parent!==window&&e.source!==window.parent)return;const d=e.data;if(!d||d.source!=='liverecsync-host'||d.type!=='agent-prefs')return;logPrefProxyPending=false;if(!d.ok){logPrefProxy=false;logPrefProxyApplied=false;logStorageOk=false;logStorageHint();return}hostLogPrefs=(d.prefs&&typeof d.prefs==='object'&&!Array.isArray(d.prefs))?d.prefs:{};logPrefProxy=true;logPrefProxyApplied=true;logStorageOk=true;applyHostLogPrefs();logStorageHint()});
+function logBaseOf(name){const m=String(name||'').match(/^(.*\.log)\.(\d+)$/);return m?m[1]:String(name||'')}
+function logArchiveIndex(name){const m=String(name||'').match(/\.log\.(\d+)$/);return m?Number(m[1]):null}
+function buildLogicalSources(raw){
+ const map=new Map();
+ for(const s of raw||[]){
+  const name=String(s&&s.name||'');if(!name)continue;
+  const base=logBaseOf(name),idx=logArchiveIndex(name);
+  let g=map.get(base);
+  if(!g){g={id:base,base,files:[],archives:[],current:null,group:base.startsWith('task-')&&!base.startsWith('task-events-')?'task':'system',taskId:null,totalBytes:0,latestModified:0};map.set(base,g)}
+  const file={name,size:Number(s.size)||0,modified_at:Number(s.modified_at)||0,archive:idx!=null||!!s.archive,task:!!s.task,idx};
+  if(file.archive)g.archives.push(file);else g.current=file;
+  g.files.push(file);g.totalBytes+=file.size;g.latestModified=Math.max(g.latestModified,file.modified_at);
+ }
+ const out=Array.from(map.values());
+ for(const g of out){
+  g.archives.sort((a,b)=>(a.idx||0)-(b.idx||0));
+  g.ordered=(g.current?[g.current]:[]).concat(g.archives);
+  g.hasCurrent=!!g.current;
+  g.preferred=g.current||g.archives[0]||null;
+  if(g.group==='task')g.taskId=g.base.slice(5,-4);
+ }
+ const priority=['agent.log','audit.log','hysteria.log','net.log','upgrade.log'];
+ out.sort((a,b)=>{
+  if(a.group!==b.group)return a.group==='system'?-1:1;
+  if(a.group==='system'){const ia=priority.indexOf(a.base),ib=priority.indexOf(b.base);const va=ia<0?99:ia,vb=ib<0?99:ib;if(va!==vb)return va-vb;return a.base.localeCompare(b.base)}
+  return b.latestModified-a.latestModified||a.base.localeCompare(b.base);
+ });
+ return out;
+}
+function currentLogical(){return logLogical.find(g=>g.id===logBase)||null}
+function chooseLogSelection(){
+ if(!logLogical.length){logBase='';logSource='';return}
+ let g=logLogical.find(x=>x.id===logBase);
+ if(!g){g=logLogical[0];logBase=g.id;logSource=''}
+ if(!g.files.some(f=>f.name===logSource))logSource=(g.preferred||{name:g.id}).name;
+ if($('#logCombined')&&$('#logCombined').checked&&!g.hasCurrent)$('#logCombined').checked=false;
+}
+function renderLogList(){
+ const wrap=$('#logList');if(!wrap)return;
+ if(!logLogical.length){wrap.innerHTML='<div class="empty">暂无日志</div>';return}
+ const combined=!!($('#logCombined')&&$('#logCombined').checked);
+ const parts=[];
+ for(const group of ['system','task']){
+  const list=logLogical.filter(g=>g.group===group);if(!list.length)continue;
+  parts.push('<div class="src-group"><div class="src-group-title">'+(group==='system'?'系统日志':'任务日志')+' <span class="n">'+list.length+' 个来源</span></div>');
+  for(const g of list){
+   const on=g.id===logBase;
+   let nameHtml='',metaHtml='';
+   const curInfo=g.current?(fmt(g.current.size)+' · '+date(g.current.modified_at)):'当前文件缺失';
+   if(group==='task'){
+    const t=(taskData.tasks||[]).find(x=>x&&x.id===g.taskId);
+    const nm=t?(t.display_name||t.anchor_name||'未命名直播间'):('旧任务 '+g.taskId.slice(0,12));
+    const st=t?statusInfo(t):null;
+    nameHtml='<div class="src-top"><span class="src-taskname" title="'+esc(nm)+'">'+esc(nm)+'</span>'+(st?'<span class="pill '+st.cls+'">'+esc(st.label)+'</span>':'')+'</div><div class="src-meta mono">'+esc(g.base)+'</div>';
+    metaHtml='<div class="src-meta">'+esc(curInfo)+(g.archives.length?' · 归档 '+g.archives.length+' 份':'')+' · 更新 '+esc(date(g.latestModified))+'</div>';
+   }else{
+    nameHtml='<div class="src-top"><span class="src-name" title="'+esc(g.base)+'">'+esc(g.base)+'</span>'+(g.hasCurrent?'':'<span class="pill warn">缺当前文件</span>')+'</div>';
+    metaHtml='<div class="src-meta">'+esc(curInfo)+(g.archives.length?' · 历史归档 '+g.archives.length+' 份':'')+' · 更新 '+esc(date(g.latestModified))+'</div>';
+   }
+   parts.push('<button type="button" class="src-item'+(on?' on':'')+'" data-base="'+esc(g.id)+'" title="'+esc(g.base)+'">'+nameHtml+metaHtml+'</button>');
+   if(on){
+    const chips=[];
+    for(const f of g.ordered){
+     const label=f.archive?('归档 .'+f.idx):'当前文件';
+     const active=!combined&&f.name===logSource;
+     chips.push('<button type="button" class="src-file'+(active?' on':'')+'" data-file="'+esc(f.name)+'" title="'+esc(f.name)+' · '+esc(fmt(f.size))+' · '+esc(date(f.modified_at))+'">'+esc(label)+'</button>');
+    }
+    if(g.hasCurrent)chips.push('<button type="button" class="src-file'+(combined?' on':'')+'" data-file="'+esc(g.id)+'" data-combined="1" title="按时间顺序读取该来源的全部历史归档与当前文件（稳定快照，不自动追更）">连续历史</button>');
+    else chips.push('<span class="hint" style="font-size:10.5px;padding:2px 3px">当前文件缺失，仅可查看单个归档</span>');
+    parts.push('<div class="src-files" role="group" aria-label="'+esc(g.base)+' 文件选择">'+chips.join('')+'</div>');
+   }
+  }
+  parts.push('</div>');
+ }
+ wrap.innerHTML=parts.join('');
+}
+function resetLogTargetState(){
+ logReqSeq++;logBusy=false;logApplied=false;logData=null;logLines=[];logSnap=null;logDerived=null;logMatches=[];logMatchLines=0;logHitIndex=-1;logAnomalies=[];logAnomCur=null;logPendingNew=0;logSnapStale=false;logNotice=null;
+ const box=$('#logBody');if(box){box.innerHTML='<div class="log-empty">正在读取日志…</div>';box.scrollTop=0}
+ const meta=$('#logMeta');if(meta)meta.textContent='正在读取…';
+ renderLogNotice();updateLogNewBadge();updateLogCountsUI();updateLogMatchUI();updateLogAnomUI();
+}
+async function loadLogSources(){
+ try{
+  const d=await api('logs/sources');
+  settingsMeta=settingsMeta||d;storage=d.storage||null;
+  logSourcesRaw=Array.isArray(d.sources)?d.sources:[];
+  logLogical=buildLogicalSources(logSourcesRaw);
+  chooseLogSelection();
+  const g=currentLogical();if(g)lsSet(LOG_LS_SOURCE,g.id);
+  renderLogList();
+  const taskGroup=((d.storage&&d.storage.groups)||[]).find(g=>g.id==='task');
+  const sysCount=logLogical.filter(g=>g.group==='system').length,taskCount=logLogical.filter(g=>g.group==='task').length;
+  $('#sStats').innerHTML='任务日志占用 <b>'+fmt(taskGroup?taskGroup.total_bytes:d.total_task_log_bytes)+'</b> · 共 '+((d.storage&&d.storage.file_count)||logSourcesRaw.length)+' 个日志文件<div>'+esc(sysCount)+' 个系统来源 · '+esc(taskCount)+' 个任务来源；轮转归档（.log.N）已归入对应逻辑来源。</div><div>原始日志已滚动并受预算约束；查看时二次脱敏、按内容推断级别着色。</div>';
+  if(currentTab==='settings')renderSettingsFromMeta();
+ }catch(e){
+  $('#logList').innerHTML='<div class="empty">'+esc((e&&e.message)||e)+'</div>';
+  $('#sStats').innerHTML='日志来源统计读取失败：'+esc((e&&e.message)||e);
+ }
+}
+async function openTaskLog(id){
+ await loadLogSources();
+ const base='task-'+id+'.log';
+ const g=logLogical.find(x=>x.id===base);
+ if(!g||(!g.current&&!g.archives.length)){notify('未找到该任务日志，可能已被清理或轮转',true);return}
+ logBase=g.id;logSource=(g.preferred||{name:g.id}).name;
+ const cb=$('#logCombined');if(cb)cb.checked=false;
+ lsSet(LOG_LS_SOURCE,logBase);
+ resetLogTargetState();renderLogList();
+ const t=(taskData.tasks||[]).find(x=>x.id===id)||{};
+ notify('正在查看任务 '+(t.display_name||t.anchor_name||id.slice(0,12))+' 的日志');
+ showTab('logs');
+}
+function syncLogTimer(){
+ if(logTimer){clearInterval(logTimer);logTimer=null}
+ if(currentTab==='logs'&&logRefreshMs>0&&!document.hidden){
+  logTimer=setInterval(()=>{if(currentTab!=='logs'||document.hidden||logRefreshMs<=0||logBusy)return;loadLog({mode:'auto'})},logRefreshMs);
+ }
+}
+function showTab(name){
+ currentTab=name;
+ $$('.tabs button').forEach(b=>b.classList.toggle('on',b.dataset.tab===name));
+ $$('.pane').forEach(p=>p.classList.toggle('on',p.id==='pane-'+name));
+ syncLogTimer();
+ if(name==='logs'){loadLogSources().then(()=>loadLog({mode:'manual'}))}
+ if(name==='files')browse(filesPath,false);
+ if(name==='settings')loadSettings();
+}
+function logAtBottom(){const b=$('#logBody');if(!b)return true;return b.scrollHeight-b.scrollTop-b.clientHeight<=28}
+function scrollLogBottom(smooth){const b=$('#logBody');if(!b)return;if(smooth&&typeof b.scrollTo==='function'){try{b.scrollTo({top:b.scrollHeight,behavior:'smooth'});return}catch(e){}}b.scrollTop=b.scrollHeight}
+function updateLogNewBadge(){const b=$('#logNew'),n=$('#logNewCount');if(!b)return;if(n)n.textContent=String(Math.max(0,logPendingNew));b.hidden=!(logPendingNew>0)}
+function setLogNotice(n){logNotice=n||null;renderLogNotice()}
+function renderLogNotice(){
+ const el=$('#logNotice');if(!el)return;
+ if(!logNotice){el.hidden=true;el.className='log-notice';el.innerHTML='';return}
+ el.hidden=false;el.className='log-notice '+(logNotice.kind||'info');
+ el.innerHTML='<span>'+esc(logNotice.text)+'</span>'+(logNotice.action==='reload'?'<button type="button" class="btn sm" id="logNoticeReload">重新加载快照</button>':'');
+}
+function updateLogMeta(){
+ const el=$('#logMeta');if(!el)return;
+ const g=currentLogical();
+ if(!logApplied||!logData){el.textContent=logSource||g?'尚未加载日志':'请选择日志来源';return}
+ const combined=!!(logSnap&&logSnap.combined);
+ const fileLabel=combined?(g?g.base:logData.file):(logSnap?logSnap.file:logData.file);
+ const parts=[fileLabel,fmt(logData.size),date(logData.modified_at)];
+ if(combined){const n=logData.parts!=null?logData.parts:(g&&g.hasCurrent?(g.archives.length+1):0);parts.push('连续历史快照 · 读取 '+n+' 个文件');}
+ else if(g&&logSnap&&logSnap.file!==g.base){parts.push('历史归档');}
+ else if(g&&g.hasCurrent&&logSnap&&logSnap.file===g.base){parts.push('当前文件');}
+ if(logData.truncated)parts.push('仅显示最近读取的尾部');
+ if(combined&&logSnapStale)parts.push('快照已过期（后端内容已变化）');
+ el.textContent=parts.join(' · ');
+ const rn=$('#logRangeN');if(rn)rn.textContent=String(logSnap?logSnap.linesLimit:(Number($('#logLines').value)||500));
+}
+function sameLines(a,b){if(a===b)return true;if(!a||!b||a.length!==b.length)return false;for(let i=0;i<a.length;i++)if(a[i]!==b[i])return false;return true}
+function isPrefixOf(prev,next){if(next.length<prev.length)return false;for(let i=0;i<prev.length;i++)if(prev[i]!==next[i])return false;return true}
+function overlapSuffixPrefix(prev,next){const maxK=Math.min(prev.length,next.length);for(let k=maxK;k>=1;k--){let ok=true;for(let i=0;i<k;i++){if(prev[prev.length-k+i]!==next[i]){ok=false;break}}if(ok)return k}return 0}
+function computeLogDerived(lines,filter,kw){
+ const levels=new Array(lines.length),byLine=new Array(lines.length),matches=[],visible=[],anomalies=[],counts={total:lines.length,error:0,warn:0,info:0,debug:0,abnormal:0};
+ const needle=String(kw||'').trim().toLowerCase();let matchLines=0;
+ for(let i=0;i<lines.length;i++){
+  const lv=levelJs(lines[i]);levels[i]=lv;counts[lv]=(counts[lv]||0)+1;if(lv==='error'||lv==='warn')counts.abnormal++;
+  const pass=filter==='all'||(filter==='error'&&lv==='error')||(filter==='warn'&&lv==='warn')||(filter==='abnormal'&&(lv==='error'||lv==='warn'));
+  if(!pass)continue;
+  visible.push(i);
+  if(lv==='error'||lv==='warn')anomalies.push(i);
+  if(needle){
+   const hay=lines[i].toLowerCase();const hs=[];let pos=0;
+   while(pos<=hay.length-needle.length){const idx=hay.indexOf(needle,pos);if(idx<0)break;const h={line:i,start:idx,end:idx+needle.length,hit:matches.length};matches.push(h);hs.push(h);pos=idx+needle.length}
+   if(hs.length){byLine[i]=hs;matchLines++}
+  }
+ }
+ return {levels,visible,counts,matches,byLine,matchLines,anomalies};
+}
+function renderLogLine(raw,derived){
+ const line=logLines[raw];const lv=derived.levels[raw]||'info';const hits=derived.byLine[raw];
+ let codeHtml;
+ if(hits&&hits.length){
+  const parts=[];let pos=0;
+  for(const h of hits){if(h.start>pos)parts.push(esc(line.slice(pos,h.start)));parts.push('<mark class="log-hit'+(h.hit===logHitIndex?' cur':'')+'" data-hit="'+h.hit+'">'+esc(line.slice(h.start,h.end))+'</mark>');pos=h.end}
+  if(pos<line.length)parts.push(esc(line.slice(pos)));
+  codeHtml=parts.join('');
+ }else codeHtml=esc(line);
+ return '<div class="log-line '+lv+'" data-raw="'+raw+'" data-lv="'+lv+'"><span class="ln">'+(raw+1)+'</span><span class="lv">'+lv.toUpperCase()+'</span><code>'+codeHtml+'</code></div>';
+}
+function updateLogCountsUI(){
+ const counts=logDerived?logDerived.counts:{total:0,error:0,warn:0,abnormal:0};
+ const set=(id,v)=>{const el=$(id);if(el)el.textContent=String(v)};
+ set('#cntAll',counts.total);set('#cntError',counts.error);set('#cntWarn',counts.warn);set('#cntAbnormal',counts.abnormal);
+ const box=$('#logCounts');if(!box)return;
+ if(!logApplied){box.textContent='当前读取范围：尚未加载';return}
+ const trunc=logData&&logData.truncated?' · 文件尾部已截断':'';
+ box.textContent='当前读取范围 '+counts.total+' 行'+trunc+' · 错误 '+counts.error+' · 警告 '+counts.warn+' · 当前显示 '+(logDerived?logDerived.visible.length:0)+' 行'+(logFilter!=='all'?'（级别筛选生效中）':'');
+}
+function updateLogMatchUI(){
+ const info=$('#logMatchInfo');const kw=String(logKeyword||'').trim();let text='未输入关键词';
+ const n=logMatches.length;
+ if(kw){if(!n)text='匹配 0 处';else{text='匹配 '+n+' 处（'+(logMatchLines||0)+' 行）';if(logHitIndex>=0&&logHitIndex<n)text+=' · 第 '+(logHitIndex+1)+' / '+n+' 处'}}
+ if(info)info.textContent=text;
+ const prev=$('#logHitPrev'),next=$('#logHitNext');if(prev)prev.disabled=!n;if(next)next.disabled=!n;
+}
+function updateLogAnomUI(){
+ const info=$('#logAnomInfo');const list=logAnomalies||[];let text='共 0 个异常';
+ if(logDerived&&logDerived.visible.length){
+  text='当前筛选内异常 '+list.length+' 行';
+  if(logAnomCur!=null){const idx=list.indexOf(logAnomCur);if(idx>=0)text+=' · 第 '+(idx+1)+' / '+list.length+' 个'}
+ }else if(logDerived)text='当前筛选内无异常';
+ if(info)info.textContent=text;
+ const has=list.length>0;['#logAnomFirst','#logAnomPrev','#logAnomNext'].forEach(id=>{const el=$(id);if(el)el.disabled=!has});
+}
+function updateLogFilterButtons(){
+ $$('#logFilterBar [data-log-level]').forEach(b=>{const on=b.dataset.logLevel===logFilter;b.classList.toggle('on',on);b.setAttribute('aria-pressed',on?'true':'false')});
+}
+function applyAnomalyMark(){
+ $$('#logBody .log-line.anom-cur').forEach(el=>el.classList.remove('anom-cur'));
+ if(logAnomCur==null)return;
+ const el=$('#logBody .log-line[data-raw="'+logAnomCur+'"]');if(el)el.classList.add('anom-cur');
+}
+function updateHitMarks(){
+ $$('#logBody mark.log-hit.cur').forEach(el=>el.classList.remove('cur'));
+ if(logHitIndex<0)return;
+ const el=$('#logBody mark.log-hit[data-hit="'+logHitIndex+'"]');if(el)el.classList.add('cur');
+}
+function scrollToLogLine(raw){
+ const body=$('#logBody');if(!body)return;const el=body.querySelector('.log-line[data-raw="'+raw+'"]');if(!el)return;
+ const br=body.getBoundingClientRect(),r=el.getBoundingClientRect();
+ const target=Math.max(0,body.scrollTop+(r.top-br.top)-Math.max(24,(body.clientHeight-r.height)/2));
+ if(typeof body.scrollTo==='function'){try{body.scrollTo({top:target,behavior:'smooth'});return}catch(e){}}
+ body.scrollTop=target;
+}
+function scrollToHit(idx){
+ const body=$('#logBody');if(!body)return;const mark=body.querySelector('mark.log-hit[data-hit="'+idx+'"]');if(!mark)return;
+ const br=body.getBoundingClientRect(),r=mark.getBoundingClientRect();
+ const target=Math.max(0,body.scrollTop+(r.top-br.top)-body.clientHeight/2+r.height/2);
+ if(typeof body.scrollTo==='function'){try{body.scrollTo({top:target,behavior:'smooth'});return}catch(e){}}
+ body.scrollTop=target;
+}
+function gotoHit(delta){
+ flushLogKeyword();
+ const kw=String(logKeyword||'').trim();
+ if(!kw){notify('请先输入要高亮的关键词');return}
+ if(!logMatches.length){notify('当前筛选结果中没有关键词匹配',true);return}
+ let idx;if(logHitIndex<0)idx=delta>0?0:logMatches.length-1;else idx=(logHitIndex+delta+logMatches.length)%logMatches.length;
+ logHitIndex=idx;updateHitMarks();updateLogMatchUI();scrollToHit(idx);
+}
+function gotoAnomaly(kind){
+ flushLogKeyword();
+ const list=logAnomalies||[];
+ if(!list.length){notify('当前筛选结果中没有错误或警告行',true);return}
+ let idx;
+ if(kind==='first')idx=0;
+ else{const cur=logAnomCur!=null?list.indexOf(logAnomCur):-1;if(cur>=0)idx=kind==='next'?(cur+1)%list.length:(cur-1+list.length)%list.length;else idx=kind==='next'?0:list.length-1}
+ logAnomCur=list[idx];applyAnomalyMark();updateLogAnomUI();scrollToLogLine(logAnomCur);
+}
+function flushLogKeyword(){
+ if(logKeywordTimer){clearTimeout(logKeywordTimer);logKeywordTimer=null}
+ const inp=$('#logSearch');const val=inp?inp.value:'';
+ if(val!==logKeyword){logKeyword=val;logHitIndex=-1;logAnomCur=null;renderLogView({keepScroll:true});return true}
+ return false;
+}
+function onLogKeywordInput(){
+ if(logKeywordTimer)clearTimeout(logKeywordTimer);
+ logKeywordTimer=setTimeout(()=>{logKeywordTimer=null;const inp=$('#logSearch');logKeyword=inp?inp.value:'';logHitIndex=-1;logAnomCur=null;renderLogView({keepScroll:true})},140);
+}
+async function copyVisibleLogs(){
+ if(!logApplied||!logDerived){notify('当前没有可复制的日志',true);return}
+ const raw=logDerived.visible.map(i=>logLines[i]);
+ if(!raw.length){notify('当前筛选结果为空，没有可复制的日志',true);return}
+ const text=raw.join('\n');let ok=false;
+ try{if(navigator.clipboard&&typeof navigator.clipboard.writeText==='function'){await navigator.clipboard.writeText(text);ok=true}}catch(e){ok=false}
+ if(!ok){
+  try{
+   const ta=document.createElement('textarea');ta.value=text;ta.setAttribute('readonly','');ta.style.position='fixed';ta.style.left='-9999px';ta.style.top='0';document.body.appendChild(ta);ta.focus();ta.select();ta.setSelectionRange(0,text.length);ok=!!(document.execCommand&&document.execCommand('copy'));ta.remove();
+  }catch(e){ok=false}
+ }
+ if(ok)notify('已复制当前筛选结果 '+raw.length+' 行（内容已由后端脱敏，保留真实换行）');
+ else notify('复制失败：浏览器未允许剪贴板访问，请手动选择日志文本复制',true);
+}
+function captureLogAnchor(){
+ const body=$('#logBody');if(!body)return null;const br=body.getBoundingClientRect();
+ const els=body.querySelectorAll('.log-line');
+ for(let i=0;i<els.length;i++){const el=els[i],r=el.getBoundingClientRect();if(r.bottom>br.top+2){const raw=Number(el.dataset.raw);if(logLines[raw]!=null)return {text:logLines[raw],raw,offset:r.top-br.top}}}
+ return null;
+}
+function restoreLogAnchor(anchor,fallbackTop){
+ const body=$('#logBody');if(!body)return;
+ if(!anchor){body.scrollTop=Math.max(0,Number(fallbackTop)||0);return}
+ const preferred=Math.min(Math.max(0,Number(anchor.raw)||0),Math.max(0,logLines.length-1));let idx=-1;
+ for(let d=0;d<logLines.length;d++){const a=preferred-d,b=preferred+d;if(a>=0&&logLines[a]===anchor.text){idx=a;break}if(b<logLines.length&&b!==a&&logLines[b]===anchor.text){idx=b;break}}
+ if(idx>=0){const el=body.querySelector('.log-line[data-raw="'+idx+'"]');if(el){const br=body.getBoundingClientRect(),r=el.getBoundingClientRect();body.scrollTop=Math.max(0,(r.top-br.top)-Number(anchor.offset||0));return}}
+ body.scrollTop=Math.max(0,Number(fallbackTop)||0);
+}
+function renderLogView(opts){
+ opts=opts||{};const body=$('#logBody');if(!body)return;
+ const oldTop=body.scrollTop;
+ const kw=String(logKeyword||'').trim();
+ const derived=computeLogDerived(logLines,logFilter,kw);
+ logDerived=derived;logMatches=derived.matches;logMatchLines=derived.matchLines;logAnomalies=derived.anomalies;
+ if(logHitIndex>=logMatches.length)logHitIndex=-1;
+ if(logAnomCur!=null&&!logAnomalies.includes(logAnomCur))logAnomCur=null;
+ let html='';
+ if(logApplied&&logLines.length){
+  if(derived.visible.length)html=derived.visible.map(raw=>renderLogLine(raw,derived)).join('');
+  else html='<div class="log-empty">（没有符合当前级别筛选的日志行）</div>';
+ }else if(logApplied&&logData){html='<div class="log-empty">（当前读取范围内没有日志行）'+(logData.truncated?' · 仅读取尾部':'')+'</div>'}
+ else html='<div class="log-empty">请选择左侧日志来源并点击“查看”</div>';
+ body.innerHTML=html;
+ updateLogCountsUI();updateLogMatchUI();updateLogAnomUI();applyAnomalyMark();
+ if(opts.scroll==='bottom'){scrollLogBottom(false);logPendingNew=0;updateLogNewBadge()}
+ else if(opts.anchor){restoreLogAnchor(opts.anchor,oldTop)}
+ else if(opts.keepScroll){body.scrollTop=oldTop}
+}
+function applyLogFull(d,target,opts){
+ opts=opts||{};
+ const body=$('#logBody');const oldTop=opts.fallbackTop!=null?Number(opts.fallbackTop):(body?body.scrollTop:0);
+ logData=d;logApplied=true;logLines=Array.isArray(d.lines)?d.lines.slice():[];
+ logSnap={base:target.base,file:target.file,combined:!!target.combined,linesLimit:target.linesLimit,raw:logLines.slice(),size:Number(d.size)||0,modified:Number(d.modified_at)||0,truncated:!!d.truncated};
+ logSnapStale=false;logPendingNew=0;
+ renderLogView({scroll:opts.scroll==='bottom'?'bottom':undefined,anchor:opts.anchor||null,fallbackTop:oldTop});
+ updateLogNewBadge();updateLogMeta();
+}
+function appendLogLinesIncremental(d,target,appended,wasAtBottom){
+ const oldLen=logLines.length;const body=$('#logBody');if(!body)return;
+ logLines=logLines.concat(appended);logData=d;
+ logSnap={base:target.base,file:target.file,combined:false,linesLimit:target.linesLimit,raw:logLines.slice(),size:Number(d.size)||0,modified:Number(d.modified_at)||0,truncated:!!d.truncated};
+ const kw=String(logKeyword||'').trim();
+ const derived=computeLogDerived(logLines,logFilter,kw);
+ logDerived=derived;logMatches=derived.matches;logMatchLines=derived.matchLines;logAnomalies=derived.anomalies;
+ if(logHitIndex>=logMatches.length)logHitIndex=-1;
+ if(logAnomCur!=null&&!logAnomalies.includes(logAnomCur))logAnomCur=null;
+ const newVisible=derived.visible.filter(i=>i>=oldLen);
+ const html=newVisible.map(raw=>renderLogLine(raw,derived)).join('');
+ if(body.querySelector('.log-empty'))body.innerHTML='';
+ if(html)body.insertAdjacentHTML('beforeend',html);
+ if(!body.querySelector('.log-line'))body.innerHTML='<div class="log-empty">'+(derived.visible.length?'（没有匹配的日志行）':'（没有符合当前级别筛选的日志行）')+'</div>';
+ applyAnomalyMark();
+ updateLogCountsUI();updateLogMatchUI();updateLogAnomUI();updateLogMeta();
+ if(wasAtBottom){logPendingNew=0;scrollLogBottom(false)}
+ else if(newVisible.length)logPendingNew+=newVisible.length;
+ updateLogNewBadge();
+}
+function applyLogIncrementalTick(d,target){
+ const newLines=Array.isArray(d.lines)?d.lines.slice():[];
+ const prevLines=logLines;const prevData=logData||{};const body=$('#logBody');
+ const wasAtBottom=logAtBottom();
+ if(sameLines(newLines,prevLines)){
+  logData=d;if(logSnap){logSnap.raw=prevLines.slice();logSnap.size=Number(d.size)||0;logSnap.modified=Number(d.modified_at)||0;logSnap.truncated=!!d.truncated}
+  updateLogMeta();return;
+ }
+ const sizeShrank=Number(d.size)<Number(prevData.size||0);
+ const modWentBack=Number(d.modified_at)<Number(prevData.modified_at||0);
+ if(!sizeShrank&&!modWentBack&&isPrefixOf(prevLines,newLines)){
+  appendLogLinesIncremental(d,target,newLines.slice(prevLines.length),wasAtBottom);return;
+ }
+ const k=overlapSuffixPrefix(prevLines,newLines);
+ if(k>0&&newLines.length>k&&!sizeShrank&&!modWentBack){
+  const appendedCount=newLines.length-k,dropped=prevLines.length-k;
+  const anchor=wasAtBottom?null:captureLogAnchor();const oldTop=body?body.scrollTop:0;
+  logNotice=null;
+  applyLogFull(d,target,{scroll:wasAtBottom?'bottom':'anchor',anchor,fallbackTop:oldTop});
+  if(!wasAtBottom&&logDerived){const vis=logDerived.visible.filter(i=>i>=k).length;if(vis>0){logPendingNew+=vis;updateLogNewBadge()}}
+  setLogNotice({kind:'warn',text:'日志读取窗口已向后滑动：新增 '+appendedCount+' 行，最早的 '+dropped+' 行已移出读取窗口；已安全重载尾部窗口。'});
+  return;
+ }
+ let reason='检测到日志轮转或内容不连续，已重新加载当前文件。';
+ if(!newLines.length&&prevLines.length)reason='日志已被清空或轮转，已重新加载（当前 0 行）。';
+ else if(sizeShrank)reason='检测到日志轮转/截断（文件大小 '+fmt(prevData.size||0)+' → '+fmt(d.size||0)+'），已安全重载当前文件。';
+ else if(modWentBack)reason='检测到日志文件被替换或修改时间回退，已安全重载当前文件。';
+ else if(k>0&&newLines.length<=k)reason='日志读取窗口变短或内容回退，已安全重载当前文件。';
+ const anchor=wasAtBottom?null:captureLogAnchor();const oldTop=body?body.scrollTop:0;
+ applyLogFull(d,target,{scroll:wasAtBottom?'bottom':'anchor',anchor,fallbackTop:oldTop});
+ setLogNotice({kind:'warn',text:reason});
+}
+function applyLogSnapshotTick(d,target){
+ const newLines=Array.isArray(d.lines)?d.lines.slice():[];
+ const oldLines=logLines;
+ const linesChanged=!sameLines(newLines,oldLines);
+ const sizeChanged=Number(d.size)!==Number(logData&&logData.size);
+ const modChanged=Number(d.modified_at)!==Number(logData&&logData.modified_at);
+ const partsChanged=Number(d.parts)!==Number(logData&&logData.parts);
+ if(!linesChanged&&!sizeChanged&&!modChanged&&!partsChanged){
+  if(logSnapStale){logSnapStale=false;setLogNotice(null);updateLogMeta()}
+  return;
+ }
+ logSnapStale=true;
+ const detail=[];if(linesChanged)detail.push('日志行内容变化');if(sizeChanged)detail.push('文件大小 '+fmt(logData&&logData.size)+' → '+fmt(d.size));if(modChanged)detail.push('修改时间变化');if(partsChanged)detail.push('读取文件数 '+esc(logData&&logData.parts)+' → '+esc(d.parts));
+ setLogNotice({kind:'warn',action:'reload',text:'连续历史模式保持稳定快照，不自动追更、不自动拼接：检测到后端内容已变化（'+(detail.join('，')||'读取结果变化')+'）。当前仍显示上次加载的快照；点击“重新加载快照”或“查看”更新。'});
+ updateLogMeta();
+}
+async function loadLog(opts){
+ opts=opts||{};const mode=opts.mode==='auto'?'auto':'manual';
+ if(mode==='auto'&&(logBusy||currentTab!=='logs'||document.hidden||logRefreshMs<=0))return;
+ const g=currentLogical();
+ if(!g||!logSource){
+  if(mode!=='auto'){logApplied=false;logData=null;logLines=[];logSnap=null;logDerived=null;logMatches=[];logMatchLines=0;logAnomalies=[];logAnomCur=null;logPendingNew=0;const m=$('#logMeta');if(m)m.textContent='暂无可用日志来源';const b=$('#logBody');if(b)b.innerHTML='<div class="log-empty">暂无可用日志来源，或日志已被清理</div>';updateLogCountsUI();updateLogMatchUI();updateLogAnomUI();updateLogNewBadge()}
+  return;
+ }
+ let combined=!!($('#logCombined')&&$('#logCombined').checked);
+ if(combined&&!g.hasCurrent){$('#logCombined').checked=false;combined=false;if(mode!=='auto')notify('当前文件不存在（可能刚轮转或已清理），无法连续查看；可查看历史归档',true)}
+ const lines=Number($('#logLines').value)||500;
+ const file=combined?g.id:logSource;
+ const target={base:g.id,file,combined,linesLimit:lines};
+ const params=new URLSearchParams({file,lines:String(lines),combined:combined?'true':'false'});
+ const seq=++logReqSeq;logBusy=true;
+ try{
+  const d=await api('logs?'+params.toString());
+  if(seq!==logReqSeq)return;
+  logBusy=false;logLastLoadAt=Date.now();
+  if(!d||!Array.isArray(d.lines))throw new Error('日志响应格式异常');
+  const same=logApplied&&logSnap&&logSnap.base===target.base&&logSnap.file===target.file&&logSnap.combined===target.combined&&logSnap.linesLimit===target.linesLimit&&d.combined===target.combined&&d.file===target.file;
+  if(mode==='auto'&&same){
+   if(logNotice&&logNotice.kind==='bad')setLogNotice(null);
+   if(target.combined)applyLogSnapshotTick(d,target);else applyLogIncrementalTick(d,target);
+  }else{
+   logKeyword=$('#logSearch')?$('#logSearch').value:logKeyword;
+   if(logKeywordTimer){clearTimeout(logKeywordTimer);logKeywordTimer=null}
+   logHitIndex=-1;logAnomCur=null;logPendingNew=0;setLogNotice(null);logSnapStale=false;logApplied=true;
+   applyLogFull(d,target,{scroll:'bottom'});
+  }
+ }catch(e){
+  if(seq!==logReqSeq)return;
+  logBusy=false;
+  const msg=(e&&e.message)||String(e||'未知错误');
+  if(mode==='auto'){
+   if(logApplied){if(!logNotice||logNotice.kind!=='bad')setLogNotice({kind:'bad',text:'自动刷新失败：'+msg+'；已保留当前显示内容，稍后自动重试。'})}
+   else{const m=$('#logMeta');if(m)m.textContent='读取失败：'+msg;const b=$('#logBody');if(b)b.innerHTML='<div class="log-empty">'+esc(msg)+'</div>';setLogNotice({kind:'bad',text:'读取失败：'+msg})}
+  }else{
+   logApplied=false;logData=null;logLines=[];logSnap=null;logSnapStale=false;logDerived=null;logMatches=[];logMatchLines=0;logHitIndex=-1;logAnomalies=[];logAnomCur=null;logPendingNew=0;
+   const m=$('#logMeta');if(m)m.textContent='读取失败：'+msg;const b=$('#logBody');if(b)b.innerHTML='<div class="log-empty">'+esc(msg)+'</div>';
+   setLogNotice({kind:'bad',text:'读取失败：'+msg});
+   updateLogCountsUI();updateLogMatchUI();updateLogAnomUI();updateLogNewBadge();
+  }
+ }
+}
+function bindLogEvents(){
+ const on=(sel,ev,fn,opt)=>{const el=$(sel);if(el)el.addEventListener(ev,fn,opt)};
+ on('#logLoad','click',()=>{flushLogKeyword();loadLog({mode:'manual'})});
+ on('#logRefresh','change',()=>{const v=Number($('#logRefresh').value);logRefreshMs=LOG_REFRESH_CHOICES.includes(v)?v:2000;const sel=$('#logRefresh');if(sel)sel.value=String(logRefreshMs);lsSet(LOG_LS_REFRESH,String(logRefreshMs));syncLogTimer()});
+ on('#logLines','change',()=>{const rn=$('#logRangeN');if(rn)rn.textContent=$('#logLines').value;flushLogKeyword();loadLog({mode:'manual'})});
+ on('#logCombined','change',()=>{const g=currentLogical();if($('#logCombined').checked&&(!g||!g.hasCurrent)){$('#logCombined').checked=false;notify('当前文件不存在（可能刚轮转或已清理），无法连续查看全部轮转文件；可读取单个历史归档',true);renderLogList();return}if(!$('#logCombined').checked&&g)logSource=(g.preferred||{name:g.id}).name;flushLogKeyword();resetLogTargetState();renderLogList();loadLog({mode:'manual'})});
+ on('#logWrap','change',()=>{const b=$('#logBody');if(b)b.classList.toggle('wrap',$('#logWrap').checked);lsSet(LOG_LS_WRAP,$('#logWrap').checked?'1':'0')});
+ on('#logSearch','input',onLogKeywordInput);
+ on('#logSearch','keydown',e=>{if(e.key==='Enter'){e.preventDefault();gotoHit(e.shiftKey?-1:1)}});
+ on('#logHitPrev','click',()=>gotoHit(-1));on('#logHitNext','click',()=>gotoHit(1));
+ on('#logCopy','click',()=>{copyVisibleLogs()});
+ on('#logTop','click',()=>{const b=$('#logBody');if(!b)return;if(typeof b.scrollTo==='function'){try{b.scrollTo({top:0,behavior:'smooth'});return}catch(e){}}b.scrollTop=0});
+ on('#logBottom','click',()=>{logPendingNew=0;updateLogNewBadge();scrollLogBottom(true)});
+ on('#logNew','click',()=>{logPendingNew=0;updateLogNewBadge();scrollLogBottom(true)});
+ on('#logNotice','click',e=>{if(e.target.closest('#logNoticeReload')){flushLogKeyword();loadLog({mode:'manual'})}});
+ on('#logAnomFirst','click',()=>gotoAnomaly('first'));on('#logAnomPrev','click',()=>gotoAnomaly('prev'));on('#logAnomNext','click',()=>gotoAnomaly('next'));
+ on('#logBody','scroll',()=>{if(logPendingNew>0&&logAtBottom()){logPendingNew=0;updateLogNewBadge()}},{passive:true});
+ $$('#logFilterBar [data-log-level]').forEach(b=>b.addEventListener('click',()=>{const f=b.dataset.logLevel;if(!['all','error','warn','abnormal'].includes(f))return;logFilter=f;logHitIndex=-1;logAnomCur=null;logPendingNew=0;updateLogFilterButtons();updateLogNewBadge();renderLogView({keepScroll:true})}));
+ on('#logList','click',e=>{
+  const fb=e.target.closest('.src-file');
+  if(fb){
+   e.preventDefault();
+   const file=fb.dataset.file||'';const base=logBaseOf(file);const g=logLogical.find(x=>x.id===base);if(!g)return;
+   if(fb.dataset.combined==='1'){
+    if(!g.hasCurrent){notify('当前文件不存在，无法连续查看全部轮转文件',true);return}
+    logBase=g.id;$('#logCombined').checked=true;if(!g.files.some(f=>f.name===logSource))logSource=(g.preferred||{name:g.id}).name;
+   }else{
+    logBase=g.id;logSource=file;$('#logCombined').checked=false;
+   }
+   lsSet(LOG_LS_SOURCE,logBase);flushLogKeyword();resetLogTargetState();renderLogList();loadLog({mode:'manual'});return;
+  }
+  const item=e.target.closest('.src-item');if(!item)return;
+  const g=logLogical.find(x=>x.id===item.dataset.base);if(!g)return;
+  logBase=g.id;$('#logCombined').checked=!!$('#logCombined').checked&&g.hasCurrent;
+  logSource=(g.preferred||{name:g.id}).name;
+  lsSet(LOG_LS_SOURCE,logBase);flushLogKeyword();resetLogTargetState();renderLogList();loadLog({mode:'manual'});
+ });
+ document.addEventListener('visibilitychange',()=>{syncLogTimer();if(!document.hidden&&currentTab==='logs'&&logRefreshMs>0&&!logBusy)loadLog({mode:'auto'})});
+ updateLogFilterButtons();updateLogMatchUI();updateLogAnomUI();updateLogNewBadge();renderLogNotice();
+}
+$$('.tabs button').forEach(b=>b.onclick=()=>showTab(b.dataset.tab));$('#refresh').onclick=()=>{loadTasks();if(currentTab==='logs'){loadLogSources().then(()=>loadLog({mode:'manual'}))}if(currentTab==='settings')loadSettings()};
+$('#taskSearch').oninput=e=>{taskQuery=e.target.value;renderTasks()};$('#taskFilter').onchange=e=>{taskFilter=e.target.value;renderTasks()};
+$('#taskTable').onclick=async e=>{const b=e.target.closest('button[data-act]');if(!b)return;const id=b.dataset.logTask;if(b.dataset.act==='events'){showEvents(id);return}if(b.dataset.act==='log'){openTaskLog(id)}}
+/* ===================== 任务详情：头部 / 双轨横向时间线 / 分段流水线 ===================== */
+let eventReqSeq=0,eventTaskId='',eventSelectedSeg=null;
+const EV_REASON_TEXT={transfer_failed:'传输失败',integrity_failed:'完整性校验失败',no_progress:'拉回无进展',auto_expired:'到期自动清理',user_destroyed:'用户销毁',user_stop:'用户停止',agent_restart:'Agent 重启中断',acked:'已被 Agent ACK 释放',agent_task_lost:'Agent 任务记录丢失'};
+const EV_NOTIFY_TEXT={pending:'待通知 Agent',confirmed:'Agent 已确认保留',failed:'通知失败（将重试）',unsupported:'旧版 Agent 不支持隔离通知'};
+const EV_REVIEW_TEXT={pending:'隔离待确认',recovering:'手动拉回中',recovered:'已手动恢复并另存',destroyed:'用户销毁',expired:'到期自动销毁'};
+const EV_RESOLUTION_TEXT={manual_recovery_acked:'手动恢复后 ACK 并释放源文件',user_quarantine_destroyed:'用户确认销毁',auto_expired:'到期自动清理',user_destroyed:'用户销毁'};
+const EV_QUARANTINE_STAGES=['app_quarantine','quarantined','quarantine_notified','quarantine_released','quarantine_recovered','quarantine_destroyed','quarantine_expired','manual_recovery_started','manual_recovery_saved','manual_recovery_failed'];
+const EV_USER_STAGES=['manual_recovery_started','manual_recovery_saved','manual_recovery_failed','destroyed','expired','quarantine_destroyed'];
+const EV_AGG_STAGES={segment_ready:{title:'分段就绪',msg:'正常分段完成并探测事件已聚合（按最早就绪时间放置）'},pull_verified:{title:'拉回并校验通过',msg:'正常拉回并校验通过事件已聚合（按最早通过时间放置）'},remote_ack:{title:'远端删除已确认',msg:'远端 ACK / 源文件释放确认事件已聚合（按最早确认时间放置）'},merged:{title:'MP4 合并完成',msg:'MP4 合并完成事件已聚合（按最早完成时间放置）；各分段合并输出路径见下方流水线'}};
+const EV_STAGE_TAGS={pull_retry:['拉回重试','warn'],pull_verified:['校验通过','ok'],ack_failed:['ACK 失败','warn'],remote_ack:['远端确认','ok'],segment_missing:['片段缺失','warn'],merge_failed:['合并失败','error'],merged:['MP4 合并','ok'],session_completed:['会话完成','ok'],session_failed:['会话失败','error'],manual_recovery_saved:['恢复已保存','ok'],quarantine_recovered:['恢复保存','ok']};
+function evReason(r){if(!r)return '未记录';return EV_REASON_TEXT[String(r)]||String(r)}
+function evNotify(n){if(!n)return '未返回';return EV_NOTIFY_TEXT[String(n)]||String(n)}
+function evReviewStatus(s){if(!s)return '未知';return EV_REVIEW_TEXT[String(s)]||String(s)}
+function evResolution(r){if(!r)return '—';return EV_RESOLUTION_TEXT[String(r)]||String(r)}
+function evPlatform(t){const raw=String(t&&t.platform||'');return raw?(PLATFORM[raw.toLowerCase()]||raw):'—'}
+function evRoomName(t){return (t&&(t.display_name||t.anchor_name))||'未知直播间'}
+function evNormalizeLevel(l){const s=String(l||'info').toLowerCase();if(s==='error'||s==='fatal')return 'error';if(s==='warn'||s==='warning')return 'warn';if(s==='ok'||s==='success')return 'ok';return 'info'}
+function evDisplayLevel(stage,raw){const lv=evNormalizeLevel(raw);if(lv==='error'||lv==='warn')return lv;if(['pull_verified','remote_ack','merged','session_completed','manual_recovery_saved','quarantine_recovered'].includes(String(stage||'')))return 'ok';return lv}
+function evEventTime(e){return Number(e&&e.ts)||0}
+function evEventDetails(e){return (e&&e.details&&typeof e.details==='object')?e.details:{}}
+function evExtractSegs(e){
+ if(!e)return [];
+ const d=evEventDetails(e);
+ if(Array.isArray(d.segments)){const arr=[];for(const v of d.segments){const n=Number(v);if(Number.isFinite(n)&&n>0&&!arr.includes(n))arr.push(n)}return arr}
+ for(const k of ['segment','agent_seq','seq','segment_seq']){const n=Number(d[k]);if(Number.isFinite(n)&&n>0)return [n]}
+ const msg=String(e.message||''),out=[],re=/#\s*(\d+)/g;let m;
+ while((m=re.exec(msg))){const n=Number(m[1]);if(Number.isFinite(n)&&n>0&&!out.includes(n))out.push(n)}
+ return out;
+}
+function evExtractSeg(e){const a=evExtractSegs(e);return a.length?a[0]:null}
+function evPartText(p){const n=Number(p);return Number.isFinite(n)?String(Math.floor(n)).padStart(3,'0'):'—'}
+function evOriginText(origin,lane){
+ if(lane!=='app')return '';
+ if(origin==='app-controller')return '来源：App 控制器事件日志（经父桥）';
+ if(origin==='agent-journal-app')return '来源：Agent 日志中的 App 回报记录';
+ return '';
+}
+function evTagsFor(stage,level){
+ const tags=[];const st=String(stage||'');
+ if(EV_STAGE_TAGS[st])tags.push({text:EV_STAGE_TAGS[st][0],cls:EV_STAGE_TAGS[st][1]});
+ else if(level==='error')tags.push({text:'错误',cls:'error'});else if(level==='warn')tags.push({text:'警告',cls:'warn'});
+ if(EV_QUARANTINE_STAGES.includes(st)||st.startsWith('quarantine_'))tags.push({text:'隔离/恢复',cls:'warn'});
+ if(EV_USER_STAGES.includes(st))tags.push({text:'用户处置',cls:'info'});
+ return tags;
+}
+function evNormalizeEvent(e,origin){
+ const stage=String(e.stage||'');const level=evDisplayLevel(stage,e.level);const segs=evExtractSegs(e);
+ return {kind:'event',ts:Number(e.ts)||0,time:String(e.time||''),level,rawLevel:evNormalizeLevel(e.level),stage,title:stageText[stage]||('事件'+(stage?' · '+stage:'')),message:String(e.message||''),segs,origin:origin||'agent',tags:evTagsFor(stage,level)};
+}
+function evSegmentLinks(segs,max){
+ const lim=max||16;const list=(segs||[]).slice(0,lim).map(n=>'<button type="button" class="seg-link" data-seg="'+n+'" title="选中分段 #'+n+'">#'+n+'</button>').join('');
+ return list+((segs||[]).length>lim?'<span class="hint" style="font-size:10.5px;padding:2px 3px">另 '+(segs.length-lim)+' 个（见下方流水线）</span>':'');
+}
+function evBuildTrack(rawList){
+ const buckets=new Map(),others=[];
+ for(const e of rawList||[]){
+  if(!e)continue;const st=String(e.stage||'');
+  if(EV_AGG_STAGES[st]&&evNormalizeLevel(e.level)==='info'){
+   const segs=evExtractSegs(e);
+   if(st==='merged'&&!segs.length){others.push(e);continue}
+   if(!buckets.has(st))buckets.set(st,[]);buckets.get(st).push(e);
+  }else others.push(e);
+ }
+ const items=others.map(e=>evNormalizeEvent(e,e._origin||'agent'));
+ let aggregatedCount=0;
+ for(const [st,list] of buckets){
+  aggregatedCount+=list.length;list.sort((a,b)=>evEventTime(a)-evEventTime(b));
+  const first=list[0],segs=[];
+  for(const e of list){for(const n of evExtractSegs(e)){if(!segs.includes(n))segs.push(n)}}
+  const meta=EV_AGG_STAGES[st];
+  items.push({kind:'summary',ts:Number(first.ts)||0,time:String(first.time||''),level:'info',stage:st+'_summary',aggStage:st,title:meta.title+' ×'+list.length,message:meta.msg+(segs.length?'；涉及分段：'+segs.map(n=>'#'+n).join('、'):''),segments:segs,origin:first._origin||'agent',tags:[{text:'已聚合',cls:'info'}]});
+ }
+ items.sort((a,b)=>(Number(a.ts)||0)-(Number(b.ts)||0));
+ return {items,rawCount:(rawList||[]).length,aggregatedCount};
+}
+function evReconstructAgent(task,st){
+ const items=[];
+ if(task.started_at)items.push({kind:'recon',ts:Number(task.started_at)||0,time:dt(task.started_at),level:'info',stage:'recon_start',title:'任务开始（按现有任务数据还原）',message:'缺少原始事件；依据任务记录：状态 '+st.label+'，开始于 '+dt(task.started_at),reconstructed:true,tags:[{text:'还原',cls:''}]});
+ if(task.ended_at){const fail=task.status==='failed'||!!task.last_error;items.push({kind:'recon',ts:Number(task.ended_at)||0,time:dt(task.ended_at),level:fail?'error':'info',stage:'recon_end',title:'任务结束（按现有任务数据还原）',message:'缺少原始事件；依据任务记录：状态 '+st.label+'，原因 '+reasonLabel(task.stop_reason)+(task.last_error?'，最近错误：'+task.last_error:''),reconstructed:true,tags:[{text:'还原',cls:''}]})}
+ items.sort((a,b)=>(Number(a.ts)||0)-(Number(b.ts)||0));
+ return items;
+}
+function evRenderNode(it,lane){
+ const lvl=it.level||'info';
+ const tags=(it.tags||[]).map(t=>'<span class="tlx-tag '+(t.cls||'')+'">'+esc(t.text)+'</span>').join('');
+ if(it.reconstructed){
+  return '<div class="tlx-node reconstructed"><div class="tlx-card"><b>'+esc(it.title)+tags+'</b><span class="tlx-msg">'+esc(it.message)+'</span><span class="tlx-note">按现有任务数据还原，不是原始事件记录</span></div></div>';
+ }
+ if(it.kind==='summary'){
+  const links=evSegmentLinks(it.segments||[],16);
+  const note=evOriginText(it.origin,lane);
+  return '<div class="tlx-node info"><div class="tlx-card"><b>'+esc(it.title)+tags+'</b><span class="tlx-msg">'+esc(it.message)+'</span>'+(links?'<div class="tlx-seglinks">'+links+'</div>':'')+(note?'<span class="tlx-note">'+esc(note)+'</span>':'')+'</div></div>';
+ }
+ const originNote=evOriginText(it.origin,lane);
+ const inner='<b>'+esc(it.title)+tags+'</b><span class="tlx-msg">'+esc(it.message)+'</span>'+(originNote?'<span class="tlx-note">'+esc(originNote)+'</span>':'');
+ const segs=it.segs||[];
+ if(segs.length===1)return '<div class="tlx-node '+lvl+'"><button type="button" class="tlx-card" data-seg="'+segs[0]+'" title="点击选中分段 #'+segs[0]+'">'+inner+'</button></div>';
+ if(segs.length>1)return '<div class="tlx-node '+lvl+'"><div class="tlx-card">'+inner+'<div class="tlx-seglinks">'+evSegmentLinks(segs,16)+'</div></div></div>';
+ return '<div class="tlx-node '+lvl+'"><div class="tlx-card">'+inner+'</div></div>';
+}
+function evBoardHtml(agentItems,appItems,agentEmpty,appEmpty,appDegraded){
+ const colMap=new Map();
+ const addCols=(items)=>{for(const it of items){const key=it.ts>0?'ts:'+it.ts:'unknown';if(!colMap.has(key))colMap.set(key,{key,ts:it.ts>0?it.ts:Infinity,label:it.time||(it.ts>0?date(it.ts):'时间未知')})}};
+ addCols(agentItems);addCols(appItems);
+ const cols=Array.from(colMap.values()).sort((a,b)=>(a.ts===b.ts?0:a.ts<b.ts?-1:1)||String(a.label).localeCompare(String(b.label)));
+ if(!cols.length)return '';
+ const N=cols.length,LABEL=112,COL=204;
+ const style='grid-template-columns:112px repeat('+N+',minmax(204px,1fr));min-width:'+(LABEL+N*COL)+'px';
+ const byCol=(items)=>{const m=new Map();for(const it of items){const key=it.ts>0?'ts:'+it.ts:'unknown';if(!m.has(key))m.set(key,[]);m.get(key).push(it)}return m};
+ const ag=byCol(agentItems),ap=byCol(appItems);
+ const parts=[];
+ parts.push('<div class="tlx-corner" style="grid-row:1">时间轴</div>');
+ cols.forEach((c,i)=>{parts.push('<div class="tlx-time" style="grid-row:1;grid-column:'+(i+2)+'" title="'+esc(c.label)+'">'+esc(c.label)+'</div>')});
+ parts.push('<div class="tlx-label" style="grid-row:2"><b>Agent 录制端</b><span class="hint">'+agentItems.length+' 个节点</span></div>');
+ if(agentItems.length){cols.forEach((c,i)=>{const nodes=ag.get(c.key)||[];parts.push('<div class="tlx-cell" style="grid-row:2;grid-column:'+(i+2)+'">'+nodes.map(it=>evRenderNode(it,'agent')).join('')+'</div>')})}
+ else parts.push('<div class="tlx-cell empty" style="grid-row:2;grid-column:2 / span '+N+'">'+esc(agentEmpty)+'</div>');
+ parts.push('<div class="tlx-label app" style="grid-row:3"><b>App 拉回端</b><span class="hint">'+appItems.length+' 个节点'+(appDegraded?' · 控制器数据不可用':'')+'</span></div>');
+ if(appItems.length){cols.forEach((c,i)=>{const nodes=ap.get(c.key)||[];parts.push('<div class="tlx-cell" style="grid-row:3;grid-column:'+(i+2)+'">'+nodes.map(it=>evRenderNode(it,'app')).join('')+'</div>')})}
+ else parts.push('<div class="tlx-cell empty" style="grid-row:3;grid-column:2 / span '+N+'">'+esc(appEmpty)+'</div>');
+ return '<div class="tlx-scroll" id="taskTimelineScroll" tabindex="0" aria-label="双轨横向时间线"><div class="tlx-board" id="taskTimelineBoard" style="'+style+'">'+parts.join('')+'</div></div>';
+}
+/* ---------- 分段流水线：Agent 字段 + Agent/App 事件 + 隔离复核 ---------- */
+function evLastOf(seqEvents,stages){let last=null;for(const e of seqEvents||[]){if(stages.includes(e.stage)){if(!last||evEventTime(e)>=evEventTime(last))last=e}}return last}
+function evPullRetryStats(seqEvents){
+ const list=(seqEvents||[]).filter(e=>e.stage==='pull_retry');let download=0,integrity=0,tunnel=0,maxInteg=0,maxNoProg=0,lastAttempt=0;
+ for(const e of list){const d=evEventDetails(e),r=String(d.reason||'');if(r==='integrity')integrity++;else if(r==='tunnel')tunnel++;else download++;maxInteg=Math.max(maxInteg,Number(d.integrity_failures)||0);maxNoProg=Math.max(maxNoProg,Number(d.no_progress_failures)||0);lastAttempt=Math.max(lastAttempt,Number(d.attempt)||0)}
+ return {count:list.length,download,integrity,tunnel,maxInteg,maxNoProg,lastAttempt,last:list.length?list[list.length-1]:null};
+}
+function evDerivePipeline(s,rv,ctx){
+ const appOk=!!ctx.appOk,activeTask=!!ctx.activeTask,fromReview=!!ctx.fromReview;
+ const seqEvents=ctx.seqEvents||[],latestSessionEv=ctx.latestSessionEv||null;
+ const q=(s&&s.quarantine)?s.quarantine:null;
+ const acked=!!(s&&s.acked),destroyed=!!(s&&s.destroyed);
+ const qPending=!!q&&q.state==='pending_review';
+ const retry=evPullRetryStats(seqEvents);
+ const verifiedEv=evLastOf(seqEvents,['pull_verified']);
+ const ackEvents=(seqEvents||[]).filter(e=>e.stage==='remote_ack'||e.stage==='ack_failed');
+ const lastAckEv=ackEvents.length?ackEvents[ackEvents.length-1]:null;
+ const remoteAckEv=lastAckEv&&lastAckEv.stage==='remote_ack'?lastAckEv:null;
+ const ackFailedEv=lastAckEv&&lastAckEv.stage==='ack_failed'?lastAckEv:null;
+ const missingEv=evLastOf(seqEvents,['segment_missing']);
+ const mergeEvs=(seqEvents||[]).filter(e=>e.stage==='merged'||e.stage==='merge_failed');
+ const lastMergeEv=mergeEvs.length?mergeEvs[mergeEvs.length-1]:null;
+ const mergeFailCount=mergeEvs.filter(e=>e.stage==='merge_failed').length;
+ const stages=[];
+ // 1) 录制
+ if(fromReview)stages.push({key:'record',label:'录制',state:'unknown',text:'待确认',detail:'Agent task.segments 未返回该分段；大小/时长来自 App 复核记录'});
+ else{
+  const hasData=Number(s.size_bytes)>0||!!s.sha256||Number(s.duration_sec)>0||Number(s.created_at)>0;
+  stages.push(hasData?{key:'record',label:'录制',state:'ok',text:'已完成',detail:'分段记录存在：'+fmt(s.size_bytes)+' · '+(Number(s.duration_sec)||0).toFixed(2)+' 秒'}:{key:'record',label:'录制',state:'warn',text:'元数据不完整',detail:'task.segments 中该分段缺少大小/校验元数据'});
+ }
+ // 2) 就绪
+ if(fromReview)stages.push({key:'ready',label:'就绪',state:'unknown',text:'待确认',detail:'缺少 Agent 分段元数据，无法确认是否完成探测'});
+ else{
+  const readyEv=seqEvents.some(e=>e.stage==='segment_ready');
+  if(readyEv)stages.push({key:'ready',label:'就绪',state:'ok',text:'已就绪',detail:'已记录 segment_ready 探测完成事件'});
+  else if(s.sha256&&(Number(s.duration_sec)>0||Number(s.created_at)>0))stages.push({key:'ready',label:'就绪',state:'ok',text:'已就绪',inferred:true,detail:'未见对应事件；按分段元数据（SHA-256/时长）推断'});
+  else stages.push({key:'ready',label:'就绪',state:'unknown',text:'待确认',detail:'未见 segment_ready 事件，且元数据不足以证明探测完成'});
+ }
+ // 3) 拉回
+ let pull;
+ if(acked)pull={state:'ok',text:'已拉回并确认',inferred:true,detail:'由 Agent acked 推断：App 已拉回并通过 ACK'+(retry.count?'；此前 pull_retry '+retry.count+' 次':'')};
+ else if(rv){
+  switch(rv.status){
+   case 'recovered':pull={state:'ok',text:'已手动拉回',detail:'手动拉回成功并通过校验，另存为独立 TS'+(retry.count?'；此前 pull_retry '+retry.count+' 次':'')};break;
+   case 'recovering':pull={state:'pending',text:'手动拉回中',detail:'第 '+(Number(rv.manual_attempts)||0)+' 次手动拉回进行中，结果待确认'};break;
+   case 'pending':pull={state:'bad',text:'拉回失败 · 已隔离',detail:'自动拉回多次失败，等待用户确认'+(retry.count?'；App 事件 pull_retry ×'+retry.count:'')};break;
+   case 'destroyed':pull={state:'skip',text:'未拉回（已销毁）',detail:'用户确认销毁远程源文件'};break;
+   case 'expired':pull={state:'skip',text:'未拉回（已到期）',detail:'隔离待确认超过保留期'};break;
+   default:pull={state:'unknown',text:'未知/待确认',detail:'App 复核状态未识别：'+String(rv.status||'空')};
+  }
+ }else if(verifiedEv){
+  const d=evEventDetails(verifiedEv);pull={state:'ok',text:'已拉回',detail:'App 事件 pull_verified：分段已拉回'+(retry.count?'；此前 pull_retry '+retry.count+' 次':'')+(d.source==='existing_ts'?'（复用本地已校验 TS）':(d.source==='existing_part'?'（复用完整分片）':''))};
+ }else if(remoteAckEv){pull={state:'ok',text:'已拉回（由远端确认推断）',inferred:true,detail:'App 事件 remote_ack：'+String(remoteAckEv.message||'')}}
+ else if(qPending)pull={state:'bad',text:'拉回失败 · 已隔离',detail:'Agent 已记录隔离待确认'+(appOk?'；App 复核记录中未找到该分段':'；App 复核记录不可用')+(retry.count?'；pull_retry ×'+retry.count:'')};
+ else if(missingEv){pull={state:'warn',text:'片段缺失 · 未拉回',detail:'App 事件 segment_missing：'+String(missingEv.message||'')}}
+ else if(destroyed)pull={state:'skip',text:'未拉回（已销毁）',detail:'远程源分段已销毁：'+(s.destroy_reason||'未记录原因')};
+ else if(retry.count>0)pull=activeTask?{state:'pending',text:'拉回重试中 ×'+retry.count,detail:'App 事件 pull_retry：'+String(retry.last.message||'')}:{state:'warn',text:'拉回未确认（有重试）',detail:'任务已结束，仅有 pull_retry ×'+retry.count+' 记录，无 pull_verified/缺失记录：'+String(retry.last.message||'')};
+ else if(activeTask)pull={state:'pending',text:'进行中/待确认',detail:'任务仍在进行；尚未收到拉回成功事件，App 端拉回进度待确认'};
+ else pull={state:'unknown',text:'未知/待确认',detail:appOk?'无 acked/隔离/拉回事件记录；App 端拉回进度未暴露':'App 端数据不可用，且无 acked 记录；是否拉回待确认'};
+ stages.push(Object.assign({key:'pull',label:'拉回'},pull));
+ // 4) 校验
+ let verify;
+ if(acked){
+  if(verifiedEv)verify={state:'ok',text:'校验通过',detail:'App 事件 pull_verified 已记录校验通过；Agent acked 已确认'};
+  else verify={state:'ok',text:'校验通过',inferred:true,detail:'由 Agent acked 推断：App 校验通过后才会 ACK 并释放源分段'};
+ }else if(rv&&rv.status==='recovered')verify={state:'ok',text:'校验通过',detail:'手动拉回重新下载并校验通过后另存'+(Number(rv.integrity_failures)>0?'（此前完整性失败 '+rv.integrity_failures+' 次）':'')};
+ else if(rv&&(rv.status==='pending'||rv.status==='recovering')){
+  const integ=Math.max(Number(rv.integrity_failures)||0,retry.maxInteg);
+  if(integ>0)verify={state:'bad',text:'校验失败 ×'+integ,detail:'完整性校验连续失败 '+integ+' 次'+(rv.last_error?'；最近错误：'+rv.last_error:'')+(retry.last?'；最近 pull_retry：'+String(retry.last.message||''):'')};
+  else if(String(rv.reason||'')==='transfer_failed'||(Number(rv.no_progress_failures)||0)>0||retry.count>0)verify={state:'unknown',text:'未完成校验',detail:'拉回未完成，暂无校验通过记录；隔离原因：'+evReason(rv.reason)+(retry.count?'；pull_retry ×'+retry.count:'')+(retry.last?'；最近：'+String(retry.last.message||''):'')};
+  else verify={state:'unknown',text:'未通过/待确认',detail:'隔离中，尚无校验通过记录；原因：'+evReason(rv.reason)};
+ }else if(rv&&(rv.status==='destroyed'||rv.status==='expired'))verify={state:'skip',text:'不适用',detail:'分段未拉回，未执行校验'};
+ else if(rv)verify={state:'unknown',text:'待确认',detail:'App 复核状态未识别'};
+ else if(verifiedEv){
+  const d=evEventDetails(verifiedEv);let detail='App 事件 pull_verified：校验通过';
+  if(d.sha256_prefix)detail+='；SHA-256 前缀 '+String(d.sha256_prefix);
+  if(d.duration_sec!=null)detail+='；时长 '+(Number(d.duration_sec)||0).toFixed(2)+' 秒';
+  if(d.elapsed_ms!=null)detail+='；耗时 '+String(d.elapsed_ms)+' ms';
+  if(d.acked===true)detail+='；ACK 成功';else if(d.acked===false)detail+='；ACK 待确认/后台重试';
+  verify={state:'ok',text:'校验通过',detail};
+ }else if(missingEv)verify={state:'skip',text:'未校验（片段缺失）',detail:'片段缺失并跳过，未拉回本地 TS；无校验通过记录'};
+ else if(destroyed)verify={state:'skip',text:'不适用',detail:'源分段已销毁，未拉回校验'};
+ else if(retry.integrity>0||retry.maxInteg>0){const n=Math.max(retry.integrity,retry.maxInteg);verify={state:'warn',text:'校验失败（重试中）×'+n,detail:'App 事件 pull_retry：完整性校验失败 '+n+' 次'+(retry.last?'；最近：'+String(retry.last.message||''):'')+(appOk?'':'（App 端数据不可用）')};}
+ else if(retry.count>0)verify={state:'unknown',text:'尚未校验',detail:'仅有下载/隧道 pull_retry ×'+retry.count+'，尚无 pull_verified 校验通过事件'};
+ else if(q){
+  const integ=Number(q.integrity_failures)||0;
+  if(integ>0)verify={state:'bad',text:'校验失败 ×'+integ,detail:'依据 Agent 隔离记录；'+(appOk?'App 端最近错误未返回':'App 端错误明细不可用')};
+  else if(String(q.reason||'')==='transfer_failed'||(Number(q.no_progress_failures)||0)>0)verify={state:'unknown',text:'未完成校验',detail:'自动拉回未完成，暂无校验通过记录；依据 Agent 隔离记录原因：'+evReason(q.reason)+(appOk?'（App 端校验明细未返回）':'（App 端不可用）')};
+  else verify={state:'unknown',text:'待确认',detail:'缺少 App 端校验结果；Agent 隔离记录原因：'+evReason(q.reason)};
+ }else verify={state:'unknown',text:'待确认',detail:'缺少 App 端校验结果；仅 acked 或 pull_verified 可证明校验通过'};
+ stages.push(Object.assign({key:'verify',label:'校验'},verify));
+ // 5) 合并
+ let merge;
+ if(lastMergeEv&&lastMergeEv.stage==='merged'){
+  const d=evEventDetails(lastMergeEv);let detail='App 事件 merged：已生成 part '+evPartText(d.part)+(d.incomplete?'（会话不完整，存在缺失分段）':'');
+  if(d.bytes!=null)detail+='；'+fmt(d.bytes);
+  if(d.duration_sec!=null)detail+=' · '+(Number(d.duration_sec)||0).toFixed(2)+' 秒';
+  if(mergeFailCount>0)detail+='；此前 merge_failed '+mergeFailCount+' 次后成功';
+  if(d.adopted_existing)detail+='；复用已存在且核对一致的输出';
+  merge={state:'ok',text:'已合并为 MP4',detail};
+ }else if(lastMergeEv&&lastMergeEv.stage==='merge_failed'){
+  merge={state:'bad',text:'合并失败',detail:String(lastMergeEv.message||'合并失败')+(mergeFailCount>1?'（累计 merge_failed '+mergeFailCount+' 次，后续会自动重试）':'')};
+ }else if(rv&&rv.status==='recovered')merge={state:'skip',text:'不参与正常合并',detail:'手动恢复的缺段另存为独立 TS；是否参与后续合并未返回记录'};
+ else if(rv&&(rv.status==='pending'||rv.status==='recovering'))merge={state:'skip',text:'未合并',detail:'分段尚未成功拉回；无合并记录'};
+ else if(missingEv)merge={state:'skip',text:'未参与合并（片段缺失）',detail:'片段缺失并跳过，继续合并现有内容；该分段未合并'};
+ else if((rv&&(rv.status==='destroyed'||rv.status==='expired'))||destroyed)merge={state:'skip',text:'未合并',detail:'远程源分段已销毁或到期；无合并记录'};
+ else if(latestSessionEv&&latestSessionEv.stage==='session_failed')merge={state:'bad',text:'未合并（会话失败）',detail:'App 事件 session_failed：'+String(latestSessionEv.message||'')};
+ else if(acked)merge={state:'unknown',text:'待确认',detail:'尚无该分段的 merged/merge_failed 事件；Agent acked 不等于合并完成'+(latestSessionEv&&latestSessionEv.stage==='session_completed'?'；会话已完成但未列出逐段合并记录':'')};
+ else if(latestSessionEv&&latestSessionEv.stage==='session_completed')merge={state:'unknown',text:'待确认',detail:'App 事件 session_completed 未列出该分段的 merged 记录；是否合并待确认'};
+ else merge={state:'unknown',text:'待确认',detail:'尚无 merged/merge_failed 事件；当前数据无法判断是否合并'};
+ stages.push(Object.assign({key:'merge',label:'合并'},merge));
+ // 6) 远端确认
+ let remote;
+ if(acked)remote={state:'ok',text:'已确认并释放源文件',detail:remoteAckEv?'Agent acked=true；App 事件 remote_ack：'+String(remoteAckEv.message||''):'Agent acked=true，远程源分段已删除'};
+ else if(remoteAckEv)remote={state:'ok',text:'远端已确认',detail:'App 事件 remote_ack：'+String(remoteAckEv.message||'')};
+ else if(ackFailedEv)remote={state:'warn',text:'ACK 失败 · 后台重试中',detail:'App 事件 ack_failed：'+String(ackFailedEv.message||'')};
+ else if(rv){
+  switch(rv.status){
+   case 'recovered':remote=(rv.source_cleanup_pending||!acked)?{state:'pending',text:'待 Agent 确认释放',detail:rv.source_cleanup_pending?'手动恢复已另存；源文件清理/ACK 尚未完成（source_cleanup_pending=true）':'复核已恢复，但 Agent 未返回 acked/remote_ack；源文件是否释放待确认'}:{state:'ok',text:'已确认并释放源文件',detail:'Agent acked=true'};break;
+   case 'recovering':remote={state:'pending',text:'待确认',detail:'手动拉回完成后才会 ACK；当前尚未确认'};break;
+   case 'pending':remote={state:'warn',text:'未确认（隔离待确认）',detail:'Agent 保留源文件至 '+(rv.deadline?date(rv.deadline):'未返回')+'；等待用户处置'};break;
+   case 'destroyed':remote={state:'skip',text:'不适用（已销毁）',detail:'隔离源文件已销毁，不走正常 ACK'};break;
+   case 'expired':remote={state:'skip',text:'不适用（已到期）',detail:'隔离到期处理，不走正常 ACK'};break;
+   default:remote={state:'unknown',text:'待确认',detail:'App 复核状态未识别'};
+  }
+ }else if(qPending)remote={state:'warn',text:'未确认（隔离待确认）',detail:'Agent 保留源文件至 '+(q.deadline?date(q.deadline):'未返回')+'；App 复核记录'+(appOk?'未返回':'不可用')+(remoteAckEv||ackFailedEv?'':'；无 remote_ack/ack_failed 事件')};
+ else if(missingEv){const rr=String(evEventDetails(missingEv).reason||'');remote={state:'skip',text:rr==='acked'?'不适用（源已由 ACK 释放）':'不适用（片段缺失）',detail:'App 事件 segment_missing：'+String(missingEv.message||'')};}
+ else if(q&&q.state==='resolved'&&!acked&&!destroyed)remote={state:'unknown',text:'待确认',detail:'Agent 隔离状态已解除但未 ACK；源文件状态待确认'};
+ else if(destroyed)remote={state:'skip',text:'不适用（已销毁）',detail:'源分段已销毁：'+(s.destroy_reason||'未记录原因')};
+ else if(activeTask)remote={state:'pending',text:'待确认',detail:'尚无 remote_ack 事件且 Agent acked=false；等待 App 校验后 ACK'};
+ else remote={state:'unknown',text:'待确认',detail:appOk?'无 ACK/remote_ack/ack_failed 记录；远端确认状态待确认':'App 端不可用且无 ACK 记录；远端确认状态待确认'};
+ stages.push(Object.assign({key:'remote',label:'远端确认'},remote));
+ return stages;
+}
+function evVerifySummary(s,rv,ctx){
+ const seqEvents=(ctx&&ctx.seqEvents)||[];const verifiedEv=evLastOf(seqEvents,['pull_verified']);
+ const acked=!!(s&&s.acked);
+ const sha=String(s.sha256||'');
+ let html='大小 '+esc(fmt(s.size_bytes))+' · 时长 '+(Number(s.duration_sec)||0).toFixed(2)+' 秒 · SHA-256 '+(sha?'<span class="mono" title="'+esc(sha)+'">'+esc(sha.slice(0,16))+'…</span>':'<span class="muted">缺失</span>');
+ if(rv){
+  if(rv.sha256){
+   if(!sha)html+=' · App 隔离记录带 SHA-256，但 Agent 未提供，无法比对';
+   else html+=rv.sha256===sha?' · App 隔离记录 SHA-256 <span class="pxok">与 Agent 一致</span>':' · App 隔离记录 SHA-256 <span class="pxbad">与 Agent 不一致</span>';
+  }else html+=' · App 隔离记录未带 SHA-256';
+ }
+ if(acked)html+=' · <span class="pxok">已 ACK（校验通过后确认）</span>';
+ else if(rv&&rv.status==='recovered')html+=' · <span class="pxok">手动拉回校验通过</span>';
+ if(verifiedEv){
+  const d=evEventDetails(verifiedEv);let line='App 校验事件：<span class="pxok">pull_verified 通过</span>';
+  if(d.sha256_prefix)line+=' · SHA-256 前缀 <span class="mono">'+esc(String(d.sha256_prefix))+'</span>';
+  if(d.duration_sec!=null)line+=' · 时长 '+(Number(d.duration_sec)||0).toFixed(2)+' 秒';
+  if(d.elapsed_ms!=null)line+=' · 耗时 '+esc(d.elapsed_ms)+' ms';
+  if(d.acked===true)line+=' · ACK 成功';else if(d.acked===false)line+=' · ACK 待确认';
+  if(d.source)line+=' · 来源 '+esc(String(d.source));
+  html+='<div style="margin-top:2px">'+line+'</div>';
+ }
+ return html;
+}
+function evRetryHtml(s,rv,q,ctx){
+ const parts=[];const seqEvents=(ctx&&ctx.seqEvents)||[];const appOk=!!(ctx&&ctx.appOk);const retry=evPullRetryStats(seqEvents);
+ if(rv||q){
+  const auto=rv?rv.auto_attempts:q.auto_attempts;
+  const integ=rv?rv.integrity_failures:q.integrity_failures;
+  const nop=rv?rv.no_progress_failures:q.no_progress_failures;
+  const manual=rv?rv.manual_attempts:null;
+  const fn=v=>v==null?'未返回':String(Number(v)||0);
+  parts.push('Agent/复核记录：自动尝试 '+esc(fn(auto))+' 次（完整性失败 '+esc(fn(integ))+' 次 · 无进度失败 '+esc(fn(nop))+' 次） · 手动尝试 '+esc(fn(manual))+' 次');
+  const reason=rv&&rv.reason?String(rv.reason):(q&&q.reason?String(q.reason):'');
+  const message=rv&&rv.message?String(rv.message):(q&&q.message?String(q.message):'');
+  if(reason)parts.push('隔离原因：'+esc(evReason(reason))+(evReason(reason)!==reason?'（'+esc(reason)+'）':''));
+  if(message)parts.push('说明：'+esc(message));
+  if(rv&&rv.last_error)parts.push('<span class="segc-err">最近手动错误：'+esc(rv.last_error)+'</span>');
+ }
+ if(retry.count>0){
+  let line='App 事件 pull_retry：共 '+retry.count+' 次（下载 '+retry.download+' 次 · 隧道 '+retry.tunnel+' 次 · 完整性校验 '+retry.integrity+' 次';
+  if(retry.maxInteg>0)line+='，完整性失败计数最高 '+retry.maxInteg;
+  if(retry.maxNoProg>0)line+='，无进度失败计数最高 '+retry.maxNoProg;
+  if(retry.lastAttempt>0)line+='，最近为第 '+retry.lastAttempt+' 次尝试';
+  line+='）';
+  parts.push(line);
+  if(retry.last)parts.push('<span class="segc-err">最近拉回重试：'+esc(String(retry.last.message||'（无消息）'))+'</span>');
+ }
+ const ackFails=seqEvents.filter(e=>e.stage==='ack_failed');
+ if(ackFails.length){const last=ackFails[ackFails.length-1];parts.push('<span class="segc-err">App 事件 ack_failed ×'+ackFails.length+'：'+esc(String(last.message||''))+'</span>')}
+ const mergeFails=seqEvents.filter(e=>e.stage==='merge_failed');
+ if(mergeFails.length){const last=mergeFails[mergeFails.length-1];parts.push('<span class="segc-err">App 事件 merge_failed ×'+mergeFails.length+'：'+esc(String(last.message||''))+'</span>')}
+ const missingEvs=seqEvents.filter(e=>e.stage==='segment_missing');
+ if(missingEvs.length){const last=missingEvs[missingEvs.length-1];parts.push('<span class="pxwarn">App 事件 segment_missing：'+esc(String(last.message||''))+'</span>')}
+ if(!parts.length)parts.push(appOk?'无 pull_retry / ACK 失败 / 合并失败 / 隔离事件记录（旧任务可能未写入这些事件，不能据此断言重试次数为 0）。':'App 端重试与最近错误不可用（未取得 App 控制器数据），且 Agent 未记录该分段的隔离重试信息。');
+ return parts.map(p=>'<div>'+p+'</div>').join('');
+}
+function evIsolationHtml(s,rv,q,appOk){
+ const parts=[];
+ if(q){
+  let x='Agent 隔离状态：'+(q.state==='pending_review'?'<span class="pxwarn">隔离待确认</span>':q.state==='resolved'?'<span class="pxok">已解除 / 已处置</span>':'<span>'+esc(q.state||'—')+'</span>');
+  if(q.reason)x+=' · 原因：'+esc(evReason(q.reason));
+  if(q.resolution)x+=' · 处置：'+esc(evResolution(q.resolution));
+  if(q.deadline)x+=' · 保留至 '+esc(date(q.deadline));
+  if(q.reported_at)x+=' · 上报 '+esc(date(q.reported_at));
+  parts.push(x);
+ }
+ if(rv){
+  let x='App 复核状态：<b>'+esc(evReviewStatus(rv.status))+'</b> · 通知：'+esc(evNotify(rv.notify_state));
+  if(rv.manual_attempts!=null)x+=' · 手动尝试 '+esc(rv.manual_attempts)+' 次';
+  if(rv.deadline){const left=Number(rv.deadline)-Math.floor(Date.now()/1000);x+=' · 截止 '+esc(date(rv.deadline))+(left>0?'（剩余 '+esc(dur(left))+'）':'（已到期，等待维护处理）')}
+  if(rv.quarantined_at)x+=' · 隔离于 '+esc(date(rv.quarantined_at));
+  if(rv.resolved_at)x+=' · 处理于 '+esc(date(rv.resolved_at));
+  if(rv.source_cleanup_pending)x+=' · 源文件清理待确认';
+  if(rv.local_bad_path)x+=' · 本地隔离证据：<span class="mono">'+esc(rv.local_bad_path)+'</span>';
+  parts.push(x);
+ }
+ if(!appOk)parts.push('<span class="muted">App 端隔离复核记录不可用；以上仅含 Agent 侧信息。</span>');
+ return parts.map(p=>'<div>'+p+'</div>').join('');
+}
+function evSaveHtml(s,rv,q,appOk,ctx){
+ const seqEvents=(ctx&&ctx.seqEvents)||[];const latestSessionEv=(ctx&&ctx.latestSessionEv)||null;
+ const mergedEvs=seqEvents.filter(e=>e.stage==='merged');
+ const mergedPaths=[];for(const e of mergedEvs){const d=evEventDetails(e);if(d.output_path&&!mergedPaths.some(x=>x.path===d.output_path))mergedPaths.push({path:String(d.output_path),part:d.part,bytes:d.bytes,incomplete:d.incomplete})}
+ const lines=[];
+ if(rv&&rv.recovered_path)lines.push('<span class="mono segc-path">'+esc(rv.recovered_path)+'</span> <span class="hint">（手动恢复另存为独立 TS，位于远程失败文件目录）</span>');
+ if(rv&&rv.status==='recovered'&&!rv.recovered_path)lines.push('<span class="pxwarn">复核已恢复，但未返回保存路径（待确认）</span>');
+ for(const m of mergedPaths.slice(-2))lines.push('<span class="mono segc-path">'+esc(m.path)+'</span> <span class="hint">（MP4 合并输出'+(m.part!=null?' · part '+evPartText(m.part):'')+(m.incomplete?' · 会话不完整':'')+'）</span>');
+ if(lines.length)return lines.map(x=>'<div>'+x+'</div>').join('');
+ const missingEv=evLastOf(seqEvents,['segment_missing']);
+ if(rv&&(rv.status==='destroyed'||rv.status==='expired'))return '无保存文件（隔离分段已'+(rv.status==='destroyed'?'销毁':'到期处理')+'）';
+ if(rv&&(rv.status==='pending'||rv.status==='recovering'))return '尚未保存（'+(rv.status==='pending'?'隔离待确认':'手动拉回中')+'；完成并通过校验后才会另存）';
+ if(missingEv)return '<span class="pxwarn">未保存（片段缺失并跳过，不参与合并）</span>：'+esc(String(missingEv.message||''));
+ if(latestSessionEv&&latestSessionEv.stage==='session_failed')return '<span class="pxbad">未生成合并输出（会话失败）</span>：'+esc(String(latestSessionEv.message||''));
+ if(latestSessionEv&&latestSessionEv.stage==='session_completed'){
+  const dd=evEventDetails(latestSessionEv);
+  if(Number(dd.merged_parts)===0)return '无合并输出（App 事件 session_completed 显示 merged_parts=0）';
+  return '<span class="pxwarn">会话已完成，但未返回该分段的合并输出路径（待确认；无对应 merged 事件）</span>';
+ }
+ if(s.acked)return '尚无该分段的 merged 事件；正常合并输出路径待确认。Agent 已 ACK 并释放分段源文件。';
+ if(s.destroyed)return '无保存文件（远程源分段已销毁'+(s.destroy_reason?'：'+esc(s.destroy_reason):'')+'）';
+ if(q&&q.state==='pending_review')return '尚未保存（隔离待确认；'+(appOk?'未见 App 复核保存记录':'App 复核数据不可用')+'）';
+ return '保存/合并路径未暴露（待确认；缺少 merged 事件与 App 复核保存信息）';
+}
+function evAgentBadge(s,fromReview){
+ if(fromReview)return ['plain','未返回该分段'];
+ if(s.acked)return ['ok','已正常确认（ACK）'];
+ if(s.destroyed)return ['bad','已销毁'+(s.destroy_reason?' · '+s.destroy_reason:'')];
+ const q=s.quarantine;
+ if(q&&q.state==='pending_review')return ['warn','隔离待确认'];
+ if(q&&q.state==='resolved')return ['info','隔离已解除'];
+ if(s.sha256)return ['ok','已就绪'];
+ return ['warn','元数据待确认'];
+}
+function evAppBadge(s,rv,appOk,activeTask,fromReview,seqEvents){
+ if(rv){
+  const map={pending:['warn','隔离待确认'],recovering:['info','手动拉回中'],recovered:['ok','已手动恢复并另存'],destroyed:['bad','用户销毁'],expired:['bad','到期自动销毁']};
+  if(map[rv.status])return map[rv.status];
+  return ['plain','复核状态待确认'];
+ }
+ if(!fromReview&&s.acked)return ['ok',appOk?'已拉回并确认':'已拉回并确认（据 Agent acked）'];
+ if(!appOk)return ['plain','App 端数据不可用'];
+ const list=seqEvents||[];
+ const lastAck=(()=>{let last=null;for(const e of list){if(e.stage==='remote_ack'||e.stage==='ack_failed'){if(!last||evEventTime(e)>=evEventTime(last))last=e}}return last})();
+ if(lastAck&&lastAck.stage==='remote_ack')return ['ok','远端已确认'];
+ if(lastAck&&lastAck.stage==='ack_failed')return ['warn','已拉回校验 · ACK 失败重试中'];
+ if(list.some(e=>e.stage==='pull_verified'))return ['ok','已拉回并校验通过（待 ACK）'];
+ if(list.some(e=>e.stage==='segment_missing'))return ['warn','片段缺失/已跳过'];
+ if(list.some(e=>e.stage==='pull_retry'))return activeTask?['info','拉回重试中/待确认']:['warn','拉回重试后未确认'];
+ if(!fromReview&&s.quarantine&&s.quarantine.state==='pending_review')return ['warn','隔离待确认（复核记录未返回）'];
+ if(!fromReview&&s.destroyed)return ['warn','远程已销毁'];
+ if(activeTask)return ['plain','进行中/待确认'];
+ return ['warn','状态未暴露（待确认）'];
+}
+function evRenderSegment(row,ctx){
+ const s=row.s,rv=row.rv,seq=Number(s.seq);
+ const seqEvents=(ctx.seqEventsMap&&ctx.seqEventsMap.get(seq))||[];
+ const sub={appOk:ctx.appOk,activeTask:ctx.activeTask,seqEvents,fromReview:row.fromReview,latestSessionEv:ctx.latestSessionEv};
+ const pipe=evDerivePipeline(s,rv,sub);
+ const q=s.quarantine||null;
+ const ag=evAgentBadge(s,row.fromReview),ap=evAppBadge(s,rv,ctx.appOk,ctx.activeTask,row.fromReview,seqEvents);
+ const pipeHtml=pipe.map(x=>'<div class="px-step '+x.state+(x.inferred?' inferred':'')+'" data-px="'+x.key+'"><span class="px-name">'+esc(x.label)+'</span><span class="px-state">'+esc(x.text)+'</span>'+(x.detail?'<span class="px-detail">'+esc(x.detail)+'</span>':'')+'</div>').join('');
+ const isoHtml=evIsolationHtml(s,rv,q,ctx.appOk);
+ const badges='<span class="pill '+ag[0]+'">Agent：'+esc(ag[1])+'</span><span class="pill '+ap[0]+'">App：'+esc(ap[1])+'</span>'+(s.acked?'<span class="pill ok">源文件已释放</span>':'')+(q&&q.state==='pending_review'?'<span class="pill warn">隔离待确认</span>':'')+(rv&&rv.recovered_path?'<span class="pill ok">恢复文件已另存</span>':'');
+ return '<div class="segc" data-segrow="'+seq+'" tabindex="0" role="group" aria-label="分段 #'+seq+' 流水线">'+
+  '<div class="segc-head"><b>分段 #'+seq+'</b><span class="hint">'+esc(fmt(s.size_bytes))+' · '+(Number(s.duration_sec)||0).toFixed(2)+' 秒'+(row.fromReview?' · 按 App 复核记录还原':' · 创建 '+esc(date(s.created_at)))+'</span><span class="fill"></span><span class="hint">点击卡片联动时间线</span></div>'+
+  '<div class="segc-badges">'+badges+'</div>'+
+  '<div class="segc-pipe">'+pipeHtml+'</div>'+
+  '<dl class="segc-kv">'+
+   '<dt>校验摘要</dt><dd>'+evVerifySummary(s,rv,{seqEvents})+'</dd>'+
+   '<dt>重试与错误</dt><dd>'+evRetryHtml(s,rv,q,{appOk:ctx.appOk,seqEvents})+'</dd>'+
+   (isoHtml?'<dt>隔离与复核</dt><dd>'+isoHtml+'</dd>':'')+
+   '<dt>保存/合并路径</dt><dd>'+evSaveHtml(s,rv,q,ctx.appOk,{seqEvents,latestSessionEv:ctx.latestSessionEv})+'</dd>'+
+  '</dl>'+(row.fromReview?'<div class="hint" style="margin-top:7px">该分段不在 Agent task.segments 返回中：按 App 隔离复核记录还原，录制/就绪阶段保持未知。</div>':'')+'</div>';
+}
+function evHeaderHtml(task,segs,reviews,appOk,st,allEvents){
+ const room=evRoomName(task),platform=evPlatform(task);
+ const started=Number(task.started_at)||0,ended=Number(task.ended_at)||0;
+ const active=['starting','recording','stopping'].includes(String(task.status||''));
+ const now=Math.floor(Date.now()/1000);
+ const durText=started?(ended?dur(ended-started):(active?dur(Math.max(0,now-started))+'（持续中）':'—')):'—';
+ const totalBytes=segs.reduce((a,s)=>a+(Number(s&&s.size_bytes)||0),0);
+ const totalDur=segs.reduce((a,s)=>a+(Number(s&&s.duration_sec)||0),0);
+ const acked=segs.filter(s=>s&&s.acked).length,destroyed=segs.filter(s=>s&&s.destroyed).length;
+ const ready=segs.filter(s=>s&&(s.sha256||Number(s.duration_sec)>0||Number(s.created_at)>0)).length;
+ const isoSeqs=new Set();
+ for(const s of segs){if(s&&s.quarantine&&s.quarantine.state==='pending_review'&&!s.acked)isoSeqs.add(Number(s.seq))}
+ let recovered=0,extraReviewCount=0;
+ if(appOk)for(const r of reviews||[]){if(!r)continue;if(['pending','recovering'].includes(r.status))isoSeqs.add(Number(r.agent_seq));if(r.status==='recovered')recovered++;if(!segs.some(s=>Number(s.seq)===Number(r.agent_seq)))extraReviewCount++}
+ const mergedSeqs=new Set();
+ for(const e of allEvents||[]){if(e&&e.stage==='merged'){for(const n of evExtractSegs(e))mergedSeqs.add(n)}}
+ const chips=[
+  ['分段总数',String(segs.length),''],
+  ['已就绪/已探测',String(ready),''],
+  ['已确认 ACK',String(acked),acked?'ok':''],
+  ['隔离/待确认',String(isoSeqs.size),isoSeqs.size?'warn':''],
+  ['已销毁',String(destroyed),destroyed?'bad':''],
+  ['分段总大小',fmt(totalBytes),''],
+  ['分段总时长',totalDur>0?dur(totalDur):'—','']
+ ];
+ if(recovered>0)chips.push(['手动恢复另存',String(recovered),'ok']);
+ if(mergedSeqs.size>0)chips.push(['已合并（事件）',String(mergedSeqs.size),'ok']);
+ if(extraReviewCount>0)chips.push(['App 额外复核',String(extraReviewCount),'warn']);
+ const chipsHtml=chips.map(c=>'<span class="td-chip '+c[2]+'">'+esc(c[0])+' <b>'+esc(c[1])+'</b></span>').join('');
+ const facts=[
+  '<span>平台 <b>'+esc(platform)+'</b></span>',
+  '<span>直播间 <b>'+esc(room)+'</b></span>',
+  '<span>任务 <span class="mono">'+esc(task.id||'—')+'</span></span>',
+  (task.room_key?'<span>房间 <b>'+esc(task.room_key)+'</b></span>':''),
+  '<span>开始 <b>'+esc(started?dt(started):'—')+'</b></span>',
+  '<span>结束 <b>'+esc(ended?dt(ended):(active?'进行中':'—'))+'</b></span>',
+  '<span>耗时 <b>'+esc(durText)+'</b></span>',
+  '<span>结束原因 <b>'+esc(reasonLabel(task.stop_reason))+'</b></span>'
+ ].filter(Boolean).join('');
+ return '<div class="td-head" id="taskDetailHead"><div class="td-title-row"><b>'+esc(room)+'</b><span class="pill '+st.cls+'">'+esc(st.label)+'</span><span class="pill info">'+esc(platform)+'</span>'+(task.id?'<span class="pill plain">任务 '+esc(String(task.id).slice(0,12))+(String(task.id).length>12?'…':'')+'</span>':'')+'</div><div class="td-facts">'+facts+'</div><div class="td-chips">'+chipsHtml+'</div></div>';
+}
+async function showEvents(id){
+ const seq=++eventReqSeq;eventTaskId=id;eventSelectedSeg=null;
+ const t=(taskData.tasks||[]).find(x=>x.id===id)||{};
+ $('#eventTitle').textContent='任务详情 · '+(t.display_name||t.anchor_name||id.slice(0,12));
+ $('#eventBody').innerHTML='<div class="empty">正在加载任务详情与双端时间线…</div>';
+ $('#eventMask').classList.add('on');
+ const direct=(window.parent===window);
+ let detail=null,controller=null,detailErr='',appErr='';
+ const appPromise=direct?Promise.resolve(null):api('tasks/app-events?task_id='+encodeURIComponent(id)).catch(e=>{appErr=(e&&e.message)||String(e||'请求失败');return null});
+ try{
+  const [dd,cc]=await Promise.all([api('tasks/detail?id='+encodeURIComponent(id)),appPromise]);
+  detail=dd;controller=cc;
+ }catch(e){detailErr=(e&&e.message)||String(e||'加载失败')}
+ if(seq!==eventReqSeq)return;
+ if(direct)appErr='直接打开 Agent 面板（无 App 父桥），无法读取 App 端任务事件与隔离复核记录';
+ if(detailErr||!detail){$('#eventBody').innerHTML='<div class="empty">加载任务详情失败：'+esc(detailErr||'无返回数据')+'</div>';return}
+ const task=Object.assign({},t,detail.task||{});
+ const segs=Array.isArray(task.segments)?task.segments.slice().sort((a,b)=>(Number(a.seq)||0)-(Number(b.seq)||0)):[];
+ let appOk=!direct&&!appErr&&!!controller&&typeof controller==='object';
+ if(appOk&&!Array.isArray(controller.events)&&!Array.isArray(controller.reviews)){appOk=false;appErr='App 端任务事件响应格式异常'}
+ const controllerEvents=appOk&&Array.isArray(controller.events)?controller.events.filter(e=>e&&typeof e==='object'):[];
+ const reviews=appOk&&Array.isArray(controller.reviews)?controller.reviews.filter(r=>r&&typeof r==='object'):[];
+ const detailEvents=Array.isArray(detail.events)?detail.events.filter(e=>e&&typeof e==='object'):[];
+ const agentEvents=detailEvents.filter(e=>(e.source||'agent')!=='app').map(e=>Object.assign({},e,{_origin:'agent'}));
+ const journalAppEvents=detailEvents.filter(e=>e.source==='app').map(e=>Object.assign({},e,{_origin:'agent-journal-app'}));
+ const controllerEvs=controllerEvents.map(e=>Object.assign({},e,{_origin:'app-controller'}));
+ const appEventsAll=journalAppEvents.concat(controllerEvs);
+ const allEvents=agentEvents.concat(appEventsAll);
+ const st=statusInfo(task);
+ const agentMissing=agentEvents.length===0,appDegraded=!appOk;
+ const agentTrack=evBuildTrack(agentEvents);
+ const agentItems=agentMissing?evReconstructAgent(task,st):agentTrack.items;
+ const appTrack=evBuildTrack(appEventsAll);
+ const appItems=appTrack.items;
+ const extraReviews=appOk?reviews.filter(r=>!segs.some(s=>Number(s.seq)===Number(r.agent_seq))):[];
+ const rows=segs.map(s=>({s,rv:appOk?(reviews.find(r=>Number(r.agent_seq)===Number(s.seq))||null):null,fromReview:false}));
+ for(const r of extraReviews){rows.push({s:{seq:Number(r.agent_seq),size_bytes:Number(r.size_bytes)||0,duration_sec:Number(r.duration_sec)||0,sha256:r.sha256||'',created_at:0,acked:false,destroyed:false,quarantine:null},rv:r,fromReview:true})}
+ rows.sort((a,b)=>(Number(a.s.seq)||0)-(Number(b.s.seq)||0));
+ const seqEventsMap=new Map();
+ for(const e of allEvents){for(const n of evExtractSegs(e)){if(!seqEventsMap.has(n))seqEventsMap.set(n,[]);seqEventsMap.get(n).push(e)}}
+ for(const arr of seqEventsMap.values())arr.sort((a,b)=>evEventTime(a)-evEventTime(b));
+ let latestSessionEv=null;
+ for(const e of allEvents){if(e.stage==='session_completed'||e.stage==='session_failed'){if(!latestSessionEv||evEventTime(e)>=evEventTime(latestSessionEv))latestSessionEv=e}}
+ const ctx={appOk,activeTask:['starting','recording','stopping'].includes(String(task.status||'')),seqEventsMap,latestSessionEv};
+ const banners=[];
+ if(task.last_error)banners.push('<div class="td-banner bad" id="taskLastErrorBanner"><b>最近错误：</b>'+esc(task.last_error)+'</div>');
+ if(agentMissing)banners.push('<div class="td-banner warn" id="taskEventsMissingBanner"><b>缺少结构化事件，时间线不完整：</b>Agent 录制端未返回原始事件（旧任务、事件日志未记录或已清理）；录制端时间线按现有任务数据还原，不代表未发生这些过程。分段列表仍来自 task.segments。</div>');
+ if(appDegraded)banners.push('<div class="td-banner warn" id="taskAppDegradedBanner"><b>App 拉回端事件不可用：</b>'+esc(appErr||'未取得 App 控制器事件')+'。App 端时间线、隔离复核记录与保存/合并路径不完整或不可用；下面仅展示现有数据，不补造 App 事件。'+(direct?'直开 Agent 面板时属于预期降级；经 App 父桥打开可读取。':'')+'</div>');
+ const agentEmpty='缺少录制端结构化事件，且任务记录没有可用时间戳，无法还原 Agent 端时间线。';
+ const appEmpty=appDegraded?('App 控制器事件不可用'+(journalAppEvents.length===0?'；Agent 日志中也没有该任务的 App 回报记录，无法展示 App 端时间线。':'。')):'App 端事件日志为空：旧任务/尚未产生 App 事件时可能如此；不能据此判断 App 未处理。';
+ const board=evBoardHtml(agentItems,appItems,agentEmpty,appEmpty,appDegraded);
+ const timelineHtml='<div class="td-section" id="taskTimelineSection"><div class="td-section-head"><h4>双轨时间线</h4><span class="hint">Agent 录制端 / App 拉回端 · 按事件时间横向对齐</span><span class="fill"></span><span class="hint">Agent 节点 '+agentItems.length+' 个 · App 节点 '+appItems.length+' 个</span></div><div class="tlx-legend"><span><i></i>信息/正常</span><span><i class="ok"></i>成功/通过</span><span><i class="warn"></i>警告/待确认</span><span><i class="error"></i>错误/隔离失败</span><span><i class="recon"></i>按任务数据还原</span><span>正常成功类事件（segment_ready / pull_verified / remote_ack / merged）聚合计数；异常、隔离、用户处置逐条展示。</span></div>'+(board||'<div class="empty">暂无可展示的时间线节点：缺少结构化事件，且 App 端事件不可用或为空。</div>')+'<div class="hint" style="margin-top:7px;line-height:1.65">'+(agentMissing?'Agent 端为按任务记录还原的节点（虚线）；':'')+'点击带分段号的事件、聚合节点的 #分段 或合并事件的 #分段 可联动下方分段卡片。缺少结构化事件时不补造。'+(appDegraded?' App 端事件不可用，拉回端时间线不完整。':'')+'</div></div>';
+ const pipelineCards=rows.map(row=>evRenderSegment(row,ctx)).join('');
+ const pipelineHtml='<div class="td-section" id="taskPipelineSection"><div class="td-section-head"><h4>分段流水线</h4><span class="hint">录制 → 就绪 → 拉回 → 校验 → 合并 → 远端确认</span><span class="fill"></span><span class="hint" id="segSelectedInfo">点击时间线事件或下方分段卡片可联动选中分段</span></div><div class="px-legend"><span><i></i>已完成/通过</span><span><i class="warn"></i>异常/待确认</span><span><i class="bad"></i>失败/隔离</span><span><i class="pending"></i>进行中/待确认</span><span><i class="unknown"></i>未知/待确认（虚线）</span><span><i class="skip"></i>不适用/未参与</span></div>'+(rows.length?pipelineCards:'<div class="empty">暂无已探测分段（录制中可能要等首段完成；旧任务可能未保留分段元数据）。若 App 端有隔离复核记录，也会在此显示。</div>')+'</div>';
+ const footer='<div class="hint" style="margin-top:12px;line-height:1.7">数据来源：任务与分段当前状态来自 Agent tasks/detail（tasks.json 与 Agent 事件日志）；App 事件与隔离复核来自 tasks/app-events（经 App 父桥转发的 task-journal）'+(appDegraded?'，当前不可用':'')+'。流水线结合 Agent 字段（acked/destroyed/quarantine）、App 事件（pull_retry / pull_verified / ack_failed / remote_ack / segment_missing / merge_failed / merged / session_completed / session_failed）、复核记录与分段元数据推导：acked 可推断拉回/校验/确认；合并仅在返回对应 merged 事件时标为已合并，否则保持“待确认”或“未知”；保存路径来自 merged 事件的 output_path 与复核记录的 recovered_path，缺少时明确标注待确认。旧任务缺少事件时不补造。</div>';
+ $('#eventBody').innerHTML=evHeaderHtml(task,segs,reviews,appOk,st,allEvents)+banners.join('')+timelineHtml+pipelineHtml+footer;
+}
+function selectTimelineSegment(seq,originEl){
+ eventSelectedSeg=seq;
+ $$('#eventBody [data-seg]').forEach(el=>el.classList.toggle('sel',Number(el.dataset.seg)===seq));
+ $$('#eventBody [data-segrow]').forEach(el=>el.classList.toggle('sel',Number(el.dataset.segrow)===seq));
+ const row=document.querySelector('#eventBody [data-segrow="'+seq+'"]');
+ const info=$('#segSelectedInfo');
+ if(info){info.classList.add('on');info.textContent=row?('已选中分段 #'+seq+'：对应时间线事件与下方分段卡片已联动高亮'):('已选中分段 #'+seq+'：当前分段列表中没有对应卡片（可能已被清理或未同步）')}
+ if(originEl&&originEl.closest&&originEl.closest('.tlx-scroll')&&row){const body=$('#eventBody');const br=body.getBoundingClientRect(),rr=row.getBoundingClientRect();const top=Math.max(0,body.scrollTop+(rr.top-br.top)-16);if(typeof body.scrollTo==='function'){try{body.scrollTo({top,behavior:'smooth'});return}catch(e){}}body.scrollTop=top}
+}
+function bindDetailEvents(){
+ const mask=$('#eventMask'),body=$('#eventBody');if(!mask||!body)return;
+ const close=()=>{mask.classList.remove('on');eventReqSeq++;eventSelectedSeg=null};
+ const closeBtn=$('#eventClose');if(closeBtn)closeBtn.onclick=close;
+ mask.onclick=e=>{if(e.target===mask)close()};
+ document.addEventListener('keydown',e=>{if(e.key==='Escape'&&mask.classList.contains('on'))close()});
+ body.addEventListener('click',e=>{
+  const segEl=e.target.closest('[data-seg]');
+  if(segEl){const n=Number(segEl.dataset.seg);if(Number.isFinite(n)){selectTimelineSegment(n,segEl);return}}
+  const row=e.target.closest('[data-segrow]');
+  if(row){const n=Number(row.dataset.segrow);if(Number.isFinite(n))selectTimelineSegment(n,row)}
+ });
+ body.addEventListener('keydown',e=>{
+  if(e.key==='Enter'||e.key===' '){const row=e.target.closest('[data-segrow]');if(row&&e.target===row){e.preventDefault();const n=Number(row.dataset.segrow);if(Number.isFinite(n))selectTimelineSegment(n,row)}}
+ });
+}
+
+async function browse(path,preview){try{const d=await api('files?'+new URLSearchParams({path:path||'',preview:preview?'true':'false'}));if(d.kind==='dir'){filesPath=d.path||'';$('#fileRoot').textContent='根目录 '+d.root+' · 敏感配置不显示内容';$('#previewBox').style.display='none';const parts=filesPath?filesPath.split('/'):[];$('#crumb').innerHTML='<button class="btn ghost" data-go="">⌂ 根目录</button>'+parts.map((p,i)=>' / <button class="btn ghost" data-go="'+esc(parts.slice(0,i+1).join('/'))+'">'+esc(p)+'</button>').join('');$$('#crumb [data-go]').forEach(b=>b.onclick=()=>browse(b.dataset.go,false));$('#fileBody').innerHTML=d.entries.length?'<table><thead><tr><th>名称</th><th>类型</th><th>大小</th><th>修改时间</th></tr></thead><tbody>'+d.entries.map(e=>'<tr><td><button class="btn sm ghost" data-open="'+esc(e.path)+'" data-dir="'+(e.dir?'1':'0')+'">'+(e.dir?'📁 ':'📄 ')+esc(e.name)+(e.sensitive?' <span class="pill bad">敏感</span>':'')+'</button></td><td>'+(e.dir?'目录':e.symlink?'符号链接':'文件')+'</td><td class="num">'+(e.dir?'—':fmt(e.size))+'</td><td class="num">'+date(e.modified_at)+'</td></tr>').join('')+'</tbody></table>':'<div class="empty">空目录</div>';if(d.truncated)$('#fileBody').insertAdjacentHTML('beforeend','<div class="banner">目录过大，仅显示前 1000 项</div>');$$('#fileBody [data-open]').forEach(b=>b.onclick=()=>browse(b.dataset.open,b.dataset.dir!=='1'))}else{$('#previewBox').style.display='block';$('#previewTitle').innerHTML='<span class="mono">'+esc(d.path)+'</span><span class="hint">'+fmt(d.size)+' · '+date(d.modified_at)+'</span>'+ (d.sensitive?'<span class="pill bad">敏感文件</span>':'') ;$('#previewBody').textContent=d.preview!=null?d.preview:(d.preview_error||'仅显示元数据')}}catch(e){$('#fileBody').innerHTML='<div class="empty bad">'+esc(e.message)+'</div>'}}
+const GROUPS=[{id:'task',title:'任务日志',desc:'每个任务的 FFmpeg stderr 原始明细（保存前脱敏）与结构化任务事件；独立小进程按单文件大小滚动。',maxMiB:true},{id:'diagnostics',title:'运行诊断日志',desc:'agent.log、hysteria.log、net.log、upgrade.log 及其他诊断日志；受大小上限、保留份数、保留天数和组预算约束。',maxMiB:true},{id:'audit',title:'审计日志',desc:'audit.log：任务销毁、分段清理等操作审计，建议单独长期保留，避免被普通诊断预算提前删除。',maxMiB:true}];
+function num(v,fallback){const n=Number(v);return Number.isFinite(n)?n:fallback}
+function renderSettingsFromMeta(){
+ const d=settingsMeta;if(!d||!d.policy)return;
+ if(!storage&&d.storage)storage=d.storage;
+ const p=d.policy,def=d.defaults||{};
+ const used=Number(storage&&storage.total_bytes||0),budget=Math.max(1,Number(storage&&storage.total_budget_bytes||536870912));
+ const pct=Math.min(100,used/budget*100),barCls=storage&&storage.over_budget?'bad':pct>=85?'warn':'';
+ let html='';
+ if(storage){
+  html+='<section class="card log-overview"><div class="log-overview-top"><span class="log-glyph pref">总</span><h2>Agent 日志总览</h2><span class="fill"></span><span class="pill '+(storage.over_budget?'bad':'ok')+'">'+(storage.over_budget?'超出总预算':'受总预算保护')+'</span></div>'+
+   '<div class="ov-main"><span class="ov-used">'+fmt(used)+'</span><span class="ov-total">/ '+fmt(budget)+' 总预算</span></div>'+
+   '<div class="usage-bar '+barCls+'"><i style="width:'+pct.toFixed(2)+'%"></i></div>'+
+   '<div class="ov-facts"><span>'+esc(storage.file_count)+' 个日志文件</span><span>使用率 '+(used/budget*100).toFixed(2)+'%</span><span>全部三组共用此硬上限</span></div></section>';
+ }
+ html+='<div class="log-cards">';
+ const glyphs={task:['任',''],diagnostics:['诊','diag'],audit:['审','audit']};
+ for(const g of GROUPS){
+  const gp=p[g.id]||{},dp=def[g.id]||{},sg=storage?(storage.groups||[]).find(x=>x.id===g.id):null;
+  let usage='';
+  if(sg){
+   const rows=(sg.files||[]).map(f=>{
+    const badge=f.protected?'<span class="pill ok" title="活动任务日志：不因预算或手动清理删除">受保护</span>':f.archive?'<span class="pill">历史归档</span>':'<span class="pill info">当前文件</span>';
+    return '<div class="usage-row" role="listitem"><span class="name mono" title="'+esc(f.name)+'">'+esc(f.name)+'</span>'+badge+'<span class="num">'+fmt(f.size)+'</span></div>';
+   }).join('');
+   usage='<div class="usage-block"><div class="usage-head"><span>当前占用</span><b>'+esc(sg.file_count)+' 个文件 · '+fmt(sg.total_bytes)+'</b><span>/ 组预算 '+fmt(sg.policy.max_total_bytes)+'</span></div><div class="usage-files" role="list">'+(rows||'<div class="usage-empty">暂无日志文件</div>')+'</div></div>';
+  }
+  const gl=glyphs[g.id]||['·',''];
+  html+='<section class="card log-card" data-group="'+g.id+'">'+
+   '<div class="log-card-head"><span class="log-glyph '+gl[1]+'">'+gl[0]+'</span><div><h3>'+g.title+'</h3><div class="desc">'+g.desc+'</div></div></div>'+
+   '<div class="log-fields">'+
+    '<div class="field"><label>单个日志大小上限<small>当前文件写满后切出下一份</small></label><div class="input-unit"><input type="number" step="0.25" min="0.25" max="'+(g.id==='task'?16:64)+'" data-g="'+g.id+'" data-f="max_file_bytes" value="'+(num(gp.max_file_bytes,dp.max_file_bytes)/1048576)+'" aria-label="'+g.title+'单个日志大小上限 MiB"><span>MiB</span></div></div>'+
+    '<div class="field"><label>保留历史文件数<small><b>含正在写入的文件</b>；例如 3 = 当前正在写 1 份 + 历史归档 2 份</small></label><div class="input-unit"><input type="number" step="1" min="1" max="'+(g.id==='task'?11:51)+'" data-g="'+g.id+'" data-f="keep_files" value="'+esc(gp.keep_files==null?dp.keep_files:gp.keep_files)+'" aria-label="'+g.title+'保留历史文件数 含当前文件"><span>份</span></div></div>'+
+    '<div class="field"><label>日志组总预算<small>本组当前文件与历史归档合计上限</small></label><div class="input-unit"><input type="number" step="1" min="16" data-g="'+g.id+'" data-f="max_total_bytes" value="'+(num(gp.max_total_bytes,dp.max_total_bytes)/1048576)+'" aria-label="'+g.title+'日志组总预算 MiB"><span>MiB</span></div></div>'+
+    '<div class="field"><label>归档日志保留天数<small>不清除正在写入的当前文件'+(g.id==='task'?'；已结束任务按此天数清理':'')+'</small></label><div class="input-unit"><input type="number" step="1" min="1" max="'+(g.id==='task'?365:3650)+'" data-g="'+g.id+'" data-f="retention_days" value="'+esc(gp.retention_days==null?dp.retention_days:gp.retention_days)+'" aria-label="'+g.title+'归档日志保留天数"><span>天</span></div></div>'+
+   '</div><div class="rule-preview" data-rule="'+g.id+'"></div>'+usage+
+   '<div class="log-card-foot"><button class="btn sm" type="button" data-save-group="'+g.id+'">保存'+g.title+'</button><button class="btn sm danger" type="button" data-clear="'+g.id+'">清理'+g.title+'</button></div></section>';
+ }
+ const info=d.effective_diagnostic_level==='info';
+ html+='<section class="card log-card"><div class="log-card-head"><span class="log-glyph diag">控</span><div><h3>总预算与临时诊断模式</h3><div class="desc">全目录硬上限防止磁盘被日志占满；需要深挖问题时才临时开启 info 诊断。</div></div></div>'+
+  '<div class="global-block"><div class="global-block-title">Agent 日志目录总预算</div><div class="field"><label>全部日志总预算<small>任务、运行诊断、审计合计上限；不得小于任一组预算</small></label><div class="input-unit"><input type="number" step="1" min="64" data-global="total_budget_bytes" value="'+(num(p.total_budget_bytes,num(def.total_budget_bytes,536870912))/1048576)+'" aria-label="全部 Agent 日志总预算 MiB"><span>MiB</span></div></div></div>'+
+  '<div class="global-block"><div class="global-block-title">临时 FFmpeg info 诊断</div><div class="desc" style="min-height:0">默认使用 warning，保持日志精简。开启后仅之后新启动的任务输出 info 详细日志，到期自动恢复 warning，仍受滚动、份数和预算约束。</div>'+
+   '<div class="diag-option"><label class="diag-check"><input type="checkbox" id="diagEnable"'+(info?' checked':'')+'><span>开启临时 info 诊断</span></label><select id="diagMinutes" aria-label="诊断持续时间"><option value="15">持续 15 分钟</option><option value="30">持续 30 分钟</option><option value="60" selected>持续 1 小时</option><option value="120">持续 2 小时</option><option value="480">持续 8 小时</option></select></div>'+
+   '<div class="rule-preview" id="diagRule"></div></div></section>';
+  html+='</div><div class="log-actionbar"><div class="action-copy"><b>修改后请保存生效</b><span class="hint">任务日志：新任务立即采用，运行中任务下次滚动采用；其他日志：下个维护周期采用。</span></div><div class="action-buttons"><button class="btn primary" id="sSave" type="button">保存全部日志设置</button><button class="btn" id="sReset" type="button">恢复全部默认</button><button class="btn ghost" id="sRefresh" type="button">刷新占用统计</button><button class="btn" id="sSaveAllLogs" type="button">保存全部日志</button><span class="action-sep"></span><button class="btn sm danger" id="sClearAll" type="button">清理全部可清理日志</button></div></div>';
+ $('#settingsForm').innerHTML=html;
+ updateRulePreview();
+  $('#sSave').onclick=saveSettings;$('#sReset').onclick=resetSettings;$('#sRefresh').onclick=loadSettings;$('#sClearAll').onclick=()=>clearLogs('all');$('#sSaveAllLogs').onclick=()=>saveLogs('all');$$('[data-save-group]').forEach(b=>b.onclick=()=>saveLogs(b.dataset.saveGroup));
+ $$('[data-clear]').forEach(b=>b.onclick=()=>clearLogs(b.dataset.clear));
+ $$('#settingsForm input[data-g]').forEach(i=>i.oninput=updateRulePreview);
+}function updateRulePreview(){for(const g of GROUPS){const el=$('[data-rule="'+g.id+'"]');if(!el)continue;const base=$('[data-group="'+g.id+'"]');const v=f=>num(base.querySelector('[data-f="'+f+'"]').value,0);const mb=v('max_file_bytes'),keep=Math.max(1,Math.floor(v('keep_files'))),days=Math.max(1,Math.floor(v('retention_days')));el.innerHTML='当前规则：单个文件达到 <b>'+mb+' MiB</b> 换新文件；最多保留 <b>'+keep+' 个文件（含正在写入）</b>，即当前 1 份 + 历史 '+Math.max(0,keep-1)+' 份；理论最大约 <b>'+(mb*keep).toFixed(2)+' MiB/类</b>；历史归档保留 '+days+' 天。'}const de=$('#diagEnable'),dr=$('#diagRule');if(de&&dr){const info=settingsMeta&&settingsMeta.effective_diagnostic_level==='info';dr.innerHTML=info?'当前生效级别 <b>info</b>，剩余约 <b>'+dur((settingsMeta.diagnostic_remaining_secs)||0)+'</b>。重新保存勾选项会从现在起重新计时。':'当前生效级别 <b>warning</b>（默认，推荐）。'}}
+async function loadSettings(){try{const [sources,set]=await Promise.all([api('logs/sources'),api('settings')]);storage=sources.storage||null;settingsMeta=Object.assign({},set,{storage:storage,effective_diagnostic_level:set.effective_diagnostic_level||sources.effective_diagnostic_level,diagnostic_remaining_secs:set.diagnostic_remaining_secs!=null?set.diagnostic_remaining_secs:sources.diagnostic_remaining_secs});renderSettingsFromMeta()}catch(e){$('#settingsForm').innerHTML='<div class="empty bad">'+esc(e.message)+'</div>'}}
+async function saveSettings(){try{if(!confirm('确认保存并应用全部 Agent 日志策略？'))return;const base=JSON.parse(JSON.stringify(settingsMeta.policy));for(const g of GROUPS){const card=$('[data-group="'+g.id+'"]');const get=f=>Number(card.querySelector('[data-f="'+f+'"]').value);base[g.id]={max_file_bytes:Math.round(get('max_file_bytes')*1048576),keep_files:Math.round(get('keep_files')),max_total_bytes:Math.round(get('max_total_bytes')*1048576),retention_days:Math.round(get('retention_days'))}}const b=base;b.schema=2;b.total_budget_bytes=Math.round(Number($('[data-global="total_budget_bytes"]').value)*1048576);if($('#diagEnable').checked){const mins=Math.round(Number($('#diagMinutes').value))||60;b.diagnostic_level='info';b.diagnostic_until=Math.floor(Date.now()/1000)+mins*60}else{b.diagnostic_level='warning';b.diagnostic_until=0}const d=await api('settings',{method:'PUT',body:JSON.stringify(b)});notify(d.message||'已保存');await loadLogSources();await loadSettings();await loadTasks()}catch(e){notify('保存失败：'+e.message,true)}}
+async function resetSettings(){if(!confirm('恢复全部 Agent 日志策略为默认值？任务日志 1 MiB / 3 份 / 256 MiB / 7 天；运行诊断 10 MiB / 4 份 / 128 MiB / 14 天；审计 10 MiB / 6 份 / 64 MiB / 180 天；总预算 512 MiB；关闭 info。'))return;try{const d=await api('settings',{method:'PUT',body:JSON.stringify(settingsMeta.defaults)});notify(d.message||'已恢复默认');await loadLogSources();await loadSettings();await loadTasks()}catch(e){notify('恢复失败：'+e.message,true)}}
+ async function clearLogs(group){const label=group==='all'?'全部可清理日志':({task:'任务日志',diagnostics:'运行诊断日志',audit:'审计日志'}[group]||group);if(!confirm('确认手动清理【'+label+'】？\n将删除该组历史归档并清空当前日志；活动任务的当前日志和历史归档受保护不删除。审计日志清空后不可恢复。'))return;try{const d=await api('logs/clear',{method:'POST',body:JSON.stringify({group})});notify(d.message||'清理完成');resetLogTargetState();await loadLogSources();await loadSettings();await loadTasks();if(currentTab==='logs')loadLog({mode:'manual'})}catch(e){notify('清理失败：'+e.message,true)}}
+ async function saveLogs(group){const label=group==='all'?'全部日志':({task:'任务日志',diagnostics:'运行诊断日志',audit:'审计日志'}[group]||group);if(!confirm('确认把【'+label+'】保存到飞牛录像目录的 Logs 文件夹？\n将再次脱敏并生成 ZIP；保存包由您在飞牛文件管理中自行取用，App 与 Agent 不会自动删除。'))return;notify('正在打包保存日志，请稍候…');try{const d=await api('logs/save',{method:'POST',body:JSON.stringify({group})});notify(d.message||'日志已保存')}catch(e){notify('保存失败：'+e.message,true)}}
+initLogPrefs();bindLogEvents();bindDetailEvents();loadTasks();setInterval(loadTasks,2000);
+</script></body></html>

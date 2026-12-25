@@ -276,6 +276,12 @@ pub struct RemoteHostUi {
     pub can_delete: bool,
     pub delete_block_reason: Option<String>,
     pub deleting: bool,
+    #[serde(default)]
+    pub quarantine_pending_count: u32,
+    #[serde(default)]
+    pub quarantine_pending_bytes: u64,
+    #[serde(default)]
+    pub quarantine_earliest_deadline: i64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -659,16 +665,53 @@ pub struct RoomRemoteUi {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct RemoteLogView {
-    pub ok: bool,
-    pub lines: Vec<String>,
-    pub age_s: u64,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RemoteActionResponse {
     pub ok: bool,
     pub message: String,
+}
+
+/// Durable controller-side record for a segment that exhausted automatic pull retries.
+/// Recovery files and evidence belong to the user/App, never to Agent log cleanup.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct QuarantineReview {
+    pub key: String,
+    pub host_id: String,
+    pub host_name: String,
+    pub session_id: String,
+    pub room_id: u64,
+    pub platform: String,
+    pub anchor_name: String,
+    pub display_name: String,
+    pub task_id: String,
+    pub agent_seq: u32,
+    pub global_seq: u32,
+    pub size_bytes: u64,
+    pub duration_sec: f64,
+    pub sha256: String,
+    #[serde(default)] pub fingerprint: StreamFingerprint,
+    pub started_at: i64,
+    pub file_prefix: String,
+    pub reason: String,
+    pub message: String,
+    pub auto_attempts: u32,
+    pub integrity_failures: u32,
+    pub no_progress_failures: u32,
+    pub quarantined_at: i64,
+    /// pending (waiting to tell Agent), confirmed, unsupported (old Agent), failed (retry)
+    pub notify_state: String,
+    pub notified_at: Option<i64>,
+    #[serde(default)] pub last_notify_attempt_at: i64,
+    pub deadline: i64,
+    /// pending, recovering, recovered, destroyed, expired
+    pub status: String,
+    pub local_bad_path: Option<String>,
+    pub manual_attempts: u32,
+    pub last_manual_attempt_at: Option<i64>,
+    pub last_error: Option<String>,
+    pub recovered_path: Option<String>,
+    pub resolved_at: Option<i64>,
+    #[serde(default)]
+    pub source_cleanup_pending: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -692,6 +735,32 @@ pub struct PullDiagnosticReport {
     pub summary: String,
     pub checks: Vec<PullDiagnosticCheck>,
     pub generated_at: i64,
+}
+
+/// App-side result of the lightweight "健康与自检". Quick checks use a short
+/// bounded budget; optional deep Range probes are requested separately.
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+pub struct HealthSelfCheckReport {
+    pub ok: bool,
+    pub host_id: String,
+    pub host_name: String,
+    /// quick | deep
+    pub mode: String,
+    /// ok | warn | error
+    pub status: String,
+    /// True only when no confirmed hard error was found; warnings are shown separately.
+    pub healthy: bool,
+    /// True when an older Agent lacks the lightweight endpoint.
+    pub degraded: bool,
+    pub legacy_agent: bool,
+    pub agent_version: String,
+    pub summary: String,
+    pub generated_at: i64,
+    pub duration_ms: u64,
+    pub cooldown_ms: u64,
+    pub groups: Vec<crate::remote::protocol::SelfCheckGroup>,
+    #[serde(default)]
+    pub deep: Option<PullDiagnosticReport>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

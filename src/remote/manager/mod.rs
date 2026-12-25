@@ -40,7 +40,9 @@ mod hosts;
 mod maintenance;
 mod merge_flow;
 mod pull;
+mod quarantine;
 mod runtime;
+mod self_check;
 mod sessions;
 mod upgrades;
 mod views;
@@ -92,6 +94,14 @@ pub struct RemoteManager {
     hosts_persist_lock: AsyncMutex<()>,
     config_updating: StdMutex<HashSet<String>>,
     fallback_rooms: RwLock<HashMap<u64, FallbackRoom>>,
+    quarantine_reviews: RwLock<Vec<QuarantineReview>>,
+    /// In-flight background quarantine jobs ("notify:<key>" / "ack:<key>"), so the
+    /// maintenance loop never spawns duplicate Agent calls for the same review.
+    quarantine_inflight: StdMutex<HashSet<String>>,
+    /// Weak handle to self so `&self` methods (e.g. register_quarantine) can spawn
+    /// non-blocking background work without changing every caller to `&Arc<Self>`.
+    self_weak: OnceLock<Weak<Self>>,
+    self_check_guard: StdMutex<self_check::SelfCheckGuard>,
     state: OnceLock<Weak<AppState>>,
     shutdown: AtomicBool,
     assets_dir: PathBuf,
@@ -193,8 +203,25 @@ impl RemoteManager {
         for h in &hosts {
             runtime.insert(h.id.clone(), HostRuntime::default());
         }
+        let mut quarantine_reviews = store.load_quarantine_reviews();
+        // A `recovering` review means a manual pull task was running in the previous
+        // process; it cannot survive a restart. Reset it so the user can retry instead
+        // of being stuck forever behind "正在手动拉回".
+        let mut repaired_recovering = false;
+        for r in quarantine_reviews.iter_mut() {
+            if r.status == "recovering" {
+                r.status = "pending".into();
+                r.last_error = Some("App 重启时手动拉回中断，可重新发起".into());
+                repaired_recovering = true;
+            }
+        }
+        if repaired_recovering {
+            if let Err(e) = store.save_quarantine_reviews(&quarantine_reviews) {
+                tracing::error!(error = %e, "保存隔离待确认记录失败");
+            }
+        }
         let components_dir = store.components_dir.clone();
-        Ok(Arc::new(Self {
+        let manager = Arc::new(Self {
             store,
             hosts: RwLock::new(hosts),
             sessions: RwLock::new(sessions),
@@ -205,6 +232,10 @@ impl RemoteManager {
             hosts_persist_lock: AsyncMutex::new(()),
             config_updating: StdMutex::new(HashSet::new()),
             fallback_rooms: RwLock::new(HashMap::new()),
+            quarantine_reviews: RwLock::new(quarantine_reviews),
+            quarantine_inflight: StdMutex::new(HashSet::new()),
+            self_weak: OnceLock::new(),
+            self_check_guard: StdMutex::new(self_check::SelfCheckGuard::default()),
             state: OnceLock::new(),
             shutdown: AtomicBool::new(false),
             assets_dir: default_assets_dir(),
@@ -220,7 +251,9 @@ impl RemoteManager {
             local_hysteria_status: StdMutex::new(HostUpgradeStatus::default()),
             local_hysteria_version: StdMutex::new(String::new()),
             state_revision: std::sync::atomic::AtomicU64::new(1),
-        }))
+        });
+        let _ = manager.self_weak.set(Arc::downgrade(&manager));
+        Ok(manager)
     }
 
     pub async fn attach(self: &Arc<Self>, state: Arc<AppState>) -> Result<(), String> {
@@ -229,10 +262,10 @@ impl RemoteManager {
             let sessions = self.sessions.read().await;
             let mut fb = self.fallback_rooms.write().await;
             for s in sessions.iter() {
-                if !matches!(s.status, SessionStatus::Completed | SessionStatus::Failed)
-                    && s.local_fallback_active
-                    && s.handed_over
-                {
+                // Remote completion is independent from local fallback ownership.
+                // A handed-over session may already be Completed/Failed remotely
+                // while its local fallback recording still owns the room.
+                if s.local_fallback_active && s.handed_over {
                     fb.insert(s.room_id, FallbackRoom { session_id: s.id.clone() });
                 }
             }
@@ -304,6 +337,12 @@ impl RemoteManager {
         self.state.get().and_then(|w| w.upgrade())
     }
 
+    /// Weak upgrade to the owning `Arc<RemoteManager>` for spawning background work
+    /// from `&self` methods. Every manager is created through `new()` as an `Arc`.
+    fn arc_self(&self) -> Option<Arc<Self>> {
+        self.self_weak.get().and_then(|w| w.upgrade())
+    }
+
     pub(crate) fn host_lock(&self, id: &str) -> Arc<AsyncMutex<()>> {
         let mut map = self.host_locks.lock().unwrap_or_else(|e| e.into_inner());
         map.entry(id.to_string())
@@ -358,7 +397,7 @@ impl RemoteManager {
         self.sessions.read().await.iter().find(|s| s.id == id).cloned()
     }
 
-    pub(crate) async fn host_runtime(&self, id: &str) -> HostRuntime {
+    async fn host_runtime(&self, id: &str) -> HostRuntime {
         self.runtime
             .read()
             .await
@@ -367,7 +406,7 @@ impl RemoteManager {
             .unwrap_or_default()
     }
 
-    pub(crate) async fn update_runtime<F: FnOnce(&mut HostRuntime)>(&self, id: &str, f: F) {
+    async fn update_runtime<F: FnOnce(&mut HostRuntime)>(&self, id: &str, f: F) {
         let mut map = self.runtime.write().await;
         let rt = map.entry(id.to_string()).or_default();
         f(rt);
@@ -429,3 +468,6 @@ pub struct SettingsDefaults {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod quarantine_tests;

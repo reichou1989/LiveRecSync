@@ -4,7 +4,7 @@ use std::io::SeekFrom;
 use std::sync::Arc;
 
 use axum::body::{Body, Bytes};
-use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
+use axum::extract::{DefaultBodyLimit, Path, Request, State};
 use axum::http::header::{
     ACCEPT_RANGES, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, RANGE,
 };
@@ -19,7 +19,7 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio_util::io::ReaderStream;
 
 use crate::remote::protocol::{
-    AgentConfigAck, AgentConfigApply, AgentErrorBody, AgentHealth, AgentLogsView, AgentSimpleResponse,
+    AgentConfigAck, AgentConfigApply, AgentErrorBody, AgentHealth, AgentSimpleResponse,
     AgentTaskView, AgentTaskCreated, AgentTasksView, CreateTaskRequest, TASK_ID_HEADER,
 };
 
@@ -28,23 +28,36 @@ use super::record::{AgentError, AgentState};
 pub fn router(state: Arc<AgentState>) -> Router {
     let api = Router::new()
         .route("/v1/health", get(health))
+        .route("/v1/self-check", get(self_check))
         .route("/v1/system", get(system))
         .route("/v1/tasks", get(list_tasks).post(create_task))
         .route("/v1/tasks/{id}", get(get_task))
         .route("/v1/tasks/{id}/stop", post(stop_task))
         .route("/v1/tasks/{id}/destroy", post(destroy_task))
+        .route("/v1/tasks/{id}/segments/{seq}/quarantine", post(report_quarantine))
+        .route("/v1/tasks/{id}/segments/{seq}/quarantine/destroy", post(destroy_quarantined))
         .route("/v1/tasks/{id}/segments/{seq}", get(download_segment))
         .route("/v1/tasks/{id}/segments/{seq}/ack", post(ack_segment))
         .route("/v1/config/apply", post(apply_config))
         .route("/v1/config/commit", post(commit_config))
         .route("/v1/config/rollback", post(rollback_config))
         .route("/v1/service/restart-agent", post(restart_agent))
-        .route("/v1/logs", get(logs))
         .route("/v1/stale-files", get(stale_files))
         .route("/v1/upgrade", post(upload_upgrade))
         .route("/v1/components/update", post(update_components))
         .route("/v1/components/status", get(component_status))
         .route("/v1/agent/self-update", post(agent_self_update))
+        .route("/v1/ui/manifest", get(super::ui::manifest))
+        .route("/v1/ui/index.html", get(super::ui::index_html))
+        .route("/v1/ui-api/tasks", get(super::ui::tasks))
+        .route("/v1/ui-api/logs/sources", get(super::ui::logs_sources))
+        .route("/v1/ui-api/logs", get(super::ui::logs))
+        .route("/v1/ui-api/logs/clear", post(super::ui::logs_clear))
+        .route("/v1/ui-api/logs/save", post(super::ui::logs_archive))
+        .route("/v1/ui-api/tasks/events", get(super::ui::task_events))
+        .route("/v1/ui-api/tasks/detail", get(super::ui::task_detail))
+        .route("/v1/ui-api/files", get(super::ui::files))
+        .route("/v1/ui-api/settings", get(super::ui::settings_get).put(super::ui::settings_put))
         .layer(DefaultBodyLimit::max(300 * 1024 * 1024))
         .route_layer(middleware::from_fn_with_state(state.clone(), require_token));
     Router::new().merge(api).with_state(state)
@@ -86,6 +99,10 @@ fn agent_err(e: AgentError) -> Response {
 
 async fn health(State(state): State<Arc<AgentState>>) -> Json<AgentHealth> {
     Json(state.health().await)
+}
+
+async fn self_check(State(state): State<Arc<AgentState>>) -> Json<crate::remote::protocol::AgentSelfCheckReport> {
+    Json(super::self_check::light_self_check(&state).await)
 }
 
 async fn system(State(state): State<Arc<AgentState>>) -> Json<serde_json::Value> {
@@ -226,6 +243,40 @@ async fn upload_upgrade(
     Ok(Json(AgentSimpleResponse::ok("升级包已校验并暂存，将在 2 秒后安装并热重启 Agent")))
 }
 
+#[derive(Deserialize, Default)]
+struct QuarantineReportBody {
+    #[serde(default)] reason: String,
+    #[serde(default)] message: String,
+    #[serde(default)] attempts: u32,
+    #[serde(default)] integrity_failures: u32,
+    #[serde(default)] no_progress_failures: u32,
+}
+
+async fn report_quarantine(
+    State(state): State<Arc<AgentState>>,
+    Path((id, seq)): Path<(String, u32)>,
+    Json(body): Json<QuarantineReportBody>,
+) -> Result<Json<serde_json::Value>, Response> {
+    let reason = if body.reason.trim().is_empty() { "integrity_failed" } else { body.reason.trim() };
+    let info = state.report_segment_quarantine(&id, seq, reason, &body.message, body.attempts, body.integrity_failures, body.no_progress_failures)
+        .await.map_err(agent_err)?;
+    Ok(Json(json!({"ok":true,"segment":seq,"quarantine":info})))
+}
+
+async fn destroy_quarantined(
+    State(state): State<Arc<AgentState>>,
+    Path((id, seq)): Path<(String, u32)>,
+    Json(body): Json<QuarantineReportBody>,
+) -> Result<Json<serde_json::Value>, Response> {
+    let reason = match body.reason.trim() {
+        "user_quarantine_destroy" => "user_quarantine_destroy",
+        "quarantine_review_expired" => "quarantine_review_expired",
+        _ => return Err(err(StatusCode::BAD_REQUEST, "bad_reason", "不支持的隔离销毁原因")),
+    };
+    let (removed, bytes, changed) = state.destroy_quarantined_segment(&id, seq, reason).await.map_err(agent_err)?;
+    Ok(Json(json!({"ok":true,"segment":seq,"removed_files":removed,"freed_bytes":bytes,"changed":changed,"resolution":reason})))
+}
+
 async fn ack_segment(
     State(state): State<Arc<AgentState>>,
     Path((id, seq)): Path<(String, u32)>,
@@ -331,77 +382,4 @@ async fn rollback_config(
 async fn restart_agent(State(state): State<Arc<AgentState>>) -> Json<AgentSimpleResponse> {
     state.restart_agent_requested();
     Json(AgentSimpleResponse::ok("Agent 即将重启"))
-}
-
-#[derive(Deserialize, Default)]
-struct LogsQuery {
-    #[serde(default)]
-    lines: Option<usize>,
-    #[serde(default)]
-    source: Option<String>,
-    #[serde(default)]
-    task_id: Option<String>,
-}
-
-fn tail_file(path: &std::path::Path, limit: usize) -> Vec<String> {
-    crate::log_utils::tail_text(path, limit.clamp(1, 2000), 512 * 1024).0
-}
-
-async fn logs(
-    State(state): State<Arc<AgentState>>,
-    Query(q): Query<LogsQuery>,
-) -> Json<AgentLogsView> {
-    let limit = q.lines.unwrap_or(200).clamp(1, 2000);
-    let source = q.source.unwrap_or_else(|| "agent".into());
-    let logs_dir = &state.paths.logs;
-    let task_file = |id: &str| logs_dir.join(format!("task-{id}.log"));
-    let recent_task = || -> Option<std::path::PathBuf> {
-        let mut files: Vec<(std::time::SystemTime, std::path::PathBuf)> = std::fs::read_dir(logs_dir)
-            .ok()?
-            .flatten()
-            .filter_map(|e| {
-                let p = e.path();
-                let name = p.file_name()?.to_string_lossy().to_string();
-                if name.starts_with("task-") && name.ends_with(".log") {
-                    let m = e.metadata().ok()?.modified().ok()?;
-                    Some((m, p))
-                } else {
-                    None
-                }
-            })
-            .collect();
-        files.sort_by(|a, b| b.0.cmp(&a.0));
-        files.into_iter().next().map(|(_, p)| p)
-    };
-    let mut out: Vec<String> = Vec::new();
-    let mut push_labeled = |label: &str, path: &std::path::Path, n: usize| {
-        for line in tail_file(path, n) {
-            out.push(format!("[{label}] {line}"));
-        }
-    };
-    match source.as_str() {
-        "hysteria" => out = tail_file(&logs_dir.join("hysteria.log"), limit),
-        "net" => out = tail_file(&logs_dir.join("net.log"), limit),
-        "audit" => out = tail_file(&logs_dir.join("audit.log"), limit),
-        "task" => {
-            let path = q.task_id.as_deref().map(task_file).or_else(recent_task);
-            if let Some(path) = path {
-                out = tail_file(&path, limit);
-            }
-        }
-        "all" => {
-            let per = (limit / 5).max(20);
-            push_labeled("agent", &state.paths.agent_log(), per);
-            push_labeled("hysteria", &logs_dir.join("hysteria.log"), per);
-            push_labeled("net", &logs_dir.join("net.log"), per);
-            push_labeled("audit", &logs_dir.join("audit.log"), per);
-            if let Some(path) = q.task_id.as_deref().map(task_file).or_else(recent_task) {
-                push_labeled("task", &path, per);
-            }
-            let start = out.len().saturating_sub(limit);
-            out = out[start..].to_vec();
-        }
-        _ => out = tail_file(&state.paths.agent_log(), limit),
-    }
-    Json(AgentLogsView { ok: true, lines: out })
 }

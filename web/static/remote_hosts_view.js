@@ -71,10 +71,9 @@ function remoteHostCardHtml(h) {
   const outdatedComponents = componentStatus.filter(c => c && c.outdated === true);
   const dis = busy ? " disabled" : "";
   const actions = '<div class="remote-actions">' +
-    '<button class="btn sm ghost" type="button" data-ract="test" data-id="' + esc(id) + '"' + dis + '>测试连接</button>' +
-    '<button class="btn sm ghost" type="button" data-ract="pull-check" data-id="' + esc(id) + '" title="检查 Hysteria/Agent 连通性、待拉回切片、任务与分段文件、Range 下载探测和本地 .part 残留">检测拉回文件</button>' +
-    '<button class="btn sm ghost" type="button" data-ract="old-files" data-id="' + esc(id) + '" title="检测远程主机上任务结束超过24小时仍未拉回的临时文件">检测旧文件</button>' +
-    '<button class="btn sm ghost" type="button" data-ract="logs" data-id="' + esc(id) + '">日志</button>' +
+    '<button class="btn sm" type="button" data-ract="agent-panel" data-id="' + esc(id) + '" title="打开该主机 Agent 自带的扩展面板（由 Agent 版本决定内容，App 只提供通用宿主）">Agent 面板</button>' +
+    '<button class="btn sm ghost" type="button" data-ract="self-check" data-id="' + esc(id) + '"' + dis + ' title="统一自检：连接链路、Agent组件、磁盘及拉回队列；可深入检测待拉回分段">健康与自检</button>' +
+    '<button class="btn sm ghost" type="button" data-ract="quarantine" data-id="' + esc(id) + '">待确认文件' + (Number(h.quarantine_pending_count) > 0 ? '（' + esc(String(h.quarantine_pending_count)) + '）' : '') + '</button>' +
     '<button class="btn sm ghost" type="button" data-ract="edit" data-id="' + esc(id) + '"' + dis + '>编辑</button>' +
     '<button class="btn sm ghost" type="button" data-ract="upgrade" data-id="' + esc(id) + '"' + (busy || upActiveEarly ? " disabled" : "") + ' title="检查并更新 Agent、Hysteria 2、FFmpeg / ffprobe 组件（Agent 热升级不中断当前录制）">' + (upActiveEarly ? "更新中 " + esc(String(h.upgrade_progress || 0)) + "%" : (outdatedComponents.length ? "更新组件（" + esc(String(outdatedComponents.length)) + "）" : "更新组件")) + "</button>" +
     (h.enabled
@@ -89,6 +88,12 @@ function remoteHostCardHtml(h) {
     ? '<div class="room-err">心跳判定期：连续失败 ' + esc(String(h.consecutive_failures)) + " 次，约 " + esc(String(h.judging_remaining_secs || 0)) + " 秒后判定离线；期间新任务等待。</div>"
     : (h.fallback_remaining_secs != null ? '<div class="room-notice">失联兜底倒计时：' + esc(String(h.fallback_remaining_secs)) + " 秒</div>" : "");
   const err = h.last_error ? '<div class="room-err">' + esc(String(h.last_error)) + "</div>" : "";
+  const qCount = Number(h.quarantine_pending_count || 0);
+  const qDeadline = Number(h.quarantine_earliest_deadline || 0);
+  const qDays = qDeadline > 0 ? Math.max(0, Math.ceil((qDeadline - Math.floor(Date.now() / 1000)) / 86400)) : 0;
+  const quarantineWarn = qCount > 0
+    ? '<div class="alert warn remote-old-warning"><span><b>隔离文件待确认：' + esc(String(qCount)) + ' 段 · ' + esc(fmtSize(Number(h.quarantine_pending_bytes || 0))) + (qDeadline > 0 ? ' · 最早约 ' + esc(String(qDays)) + ' 天后到期' : '') + '。</b>请打开“待确认文件”决定拉回留存或销毁；不处理将按7天规则自动销毁。</span><button type="button" class="btn sm" data-ract="quarantine" data-id="' + esc(id) + '">查看</button></div>'
+    : "";
   const oldWarnKey = "old-files:" + id + ":" + String(h.old_files_tasks || 0);
   const oldWarn = Number(h.old_files_tasks) > 0
     ? (isRemoteWarningDismissed(oldWarnKey)
@@ -169,7 +174,7 @@ function remoteHostCardHtml(h) {
     '<div class="remote-meta-line">' + pendingText +
       '<span>Agent ' + esc(h.agent_version || "—") + "</span><span>Hysteria " + esc(h.hysteria_version || "—") + "</span><span>FFmpeg " + esc(h.ffmpeg_version || "—") + "</span>" +
       '<span class="' + (h.config_revision_ok ? "muted" : "remote-warn-text") + '">配置 r' + esc(String(h.config_revision || 1)) + (h.config_revision_ok ? " 已同步" : " 待同步") + "</span>" +
-    "</div>" + oldWarn + stateExtra + err + actions +
+    "</div>" + quarantineWarn + oldWarn + stateExtra + err + actions +
     (pendingDeploy ? '<div class="remote-deploy-hint"><b>一键部署：</b>远程主机执行 <code>curl -fsSL https://github.com/reichou1989/LiveRecSync/releases/latest/download/install-agent.sh | sudo bash</code>，再执行 <code>sudo /opt/liverecsync/bin/liverecsync-agent enroll</code>，把终端显示的端口、配对码和证书指纹填入 App 的“现场配对”。云安全组放行 UDP ' + esc(String(h.hop_start)) + "–" + esc(String(h.hop_end)) + " 与监听端口 " + esc(String(h.listen_port)) + "。</div>" : "") +
   "</article>";
 }

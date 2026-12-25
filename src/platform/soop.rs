@@ -246,7 +246,8 @@ fn extract_bj_id(url: &Url) -> Result<String, ResolveError> {
         .first()
         .copied()
         .ok_or_else(|| ResolveError::InvalidInput("SOOP 链接缺少主播 ID，例如 https://play.sooplive.co.kr/主播ID".to_string()))?;
-    let candidate = if first.eq_ignore_ascii_case("live") {
+    let is_live_route = first.eq_ignore_ascii_case("live");
+    let candidate = if is_live_route {
         segments
             .get(1)
             .copied()
@@ -254,6 +255,15 @@ fn extract_bj_id(url: &Url) -> Result<String, ResolveError> {
     } else {
         first
     };
+    // 直播间地址允许在主播 ID 后携带一个纯数字场次后缀（如 /blacklotusjp/299553295），
+    // 它不属于主播 ID，保存时丢弃。其他额外路径不是已支持的直播间形式，明确拒绝。
+    let used = if is_live_route { 2 } else { 1 };
+    let extra = &segments[used..];
+    if extra.len() > 1 || extra.first().is_some_and(|part| part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit())) {
+        return Err(ResolveError::InvalidInput(format!(
+            "SOOP 直播间链接在主播 ID 后只支持一个数字场次后缀，请使用 https://play.sooplive.com/{candidate} 形式的地址"
+        )));
+    }
     let bj_id = validate_bj_id(candidate)?;
     let lower = bj_id.to_ascii_lowercase();
     if RESERVED_PATH_SEGMENTS.contains(&lower.as_str()) {
@@ -1900,6 +1910,27 @@ mod tests {
             assert_eq!(parsed.platform, Platform::Soop);
             assert_eq!(parsed.room_key, key);
             assert_eq!(parsed.canonical_url, canonical);
+        }
+    }
+
+    #[test]
+    fn strips_numeric_broadcast_suffix_but_rejects_other_extra_paths() {
+        let resolver = SoopResolver::new();
+        let parsed = resolver.parse_input("https://play.sooplive.com/blacklotusjp/299553295").unwrap();
+        assert_eq!(parsed.platform, Platform::Soop);
+        assert_eq!(parsed.room_key, "blacklotusjp");
+        assert_eq!(parsed.canonical_url, "https://play.sooplive.com/blacklotusjp");
+        let plain = resolver.parse_input("https://play.sooplive.com/blacklotusjp").unwrap();
+        assert_eq!(parsed.room_key, plain.room_key);
+        assert_eq!(parsed.canonical_url, plain.canonical_url);
+
+        for input in [
+            "https://play.sooplive.com/blacklotusjp/notice",
+            "https://play.sooplive.com/blacklotusjp/123/extra",
+            "https://play.sooplive.com/blacklotusjp/123/456",
+        ] {
+            let err = resolver.parse_input(input).unwrap_err();
+            assert!(matches!(err, ResolveError::InvalidInput(_)), "{input}: {err:?}");
         }
     }
 

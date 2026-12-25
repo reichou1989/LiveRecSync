@@ -47,96 +47,6 @@ impl RemoteManager {
         }
     }
 
-    pub async fn host_logs(
-        &self,
-        id: &str,
-        lines: usize,
-        source: &str,
-        task_id: Option<&str>,
-    ) -> Result<RemoteLogView, String> {
-        let limit = lines.clamp(1, 2000);
-        let host = self.host_by_id(id).await.ok_or_else(|| "远程主机不存在".to_string())?;
-        let source = if source.trim().is_empty() { "agent" } else { source.trim() };
-        let tail = |v: Vec<String>, n: usize| -> Vec<String> {
-            let start = v.len().saturating_sub(n);
-            v[start..].to_vec()
-        };
-        let local_scheduler = || -> Vec<String> {
-            let (lines, _) = crate::log_utils::tail_text(
-                &self.store.remote_log_path(),
-                20000,
-                2 * 1024 * 1024,
-            );
-            lines
-                .into_iter()
-                .filter(|l| l.contains(id) || l.contains(&host.name))
-                .collect()
-        };
-        let local_hysteria = || -> Vec<String> {
-            let (lines, _) = crate::log_utils::tail_text(
-                &self.store.logs_dir.join(format!("hysteria-{id}.log")),
-                limit,
-                crate::log_utils::MAX_LOG_READ_BYTES,
-            );
-            lines
-        };
-        let mut out: Vec<String> = Vec::new();
-        match source {
-            "local_hysteria" => out = tail(local_hysteria(), limit),
-            "local_scheduler" => out = tail(local_scheduler(), limit),
-            "components" => {
-                let (lines, _) = crate::log_utils::tail_text(
-                    &self.store.logs_dir.join(format!("components-{id}.log")),
-                    limit,
-                    crate::log_utils::MAX_LOG_READ_BYTES,
-                );
-                out = lines;
-            }
-            "all" => {
-                let per = (limit / 6).max(20);
-                if let Ok((client, _, _)) = self.client_for_host(id).await {
-                    if let Ok(view) = client.logs_source(limit, "all", task_id).await {
-                        out.extend(view.lines.into_iter().take(limit.saturating_sub(per * 2)));
-                    }
-                }
-                for line in tail(local_hysteria(), per) {
-                    out.push(format!("[local_hysteria] {line}"));
-                }
-                for line in tail(local_scheduler(), per) {
-                    out.push(format!("[local_scheduler] {line}"));
-                }
-                out = tail(out, limit);
-            }
-            "agent" | "hysteria" | "net" | "task" | "audit" => {
-                match self.client_for_host(id).await {
-                    Ok((client, _, _)) => match client.logs_source(limit, source, task_id).await {
-                        Ok(view) => out = view.lines,
-                        Err(e) => {
-                            out.push(format!("[读取远程 {source} 日志失败] {e}"));
-                            out.extend(tail(local_scheduler(), limit.saturating_sub(1)));
-                        }
-                    },
-                    Err(e) => {
-                        out.push(format!("[远程主机不可达，显示本机调度日志] {e}"));
-                        out.extend(tail(local_scheduler(), limit.saturating_sub(1)));
-                    }
-                }
-            }
-            _ => out = tail(local_scheduler(), limit),
-        }
-        let age_s = std::fs::metadata(self.store.remote_log_path())
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|t| t.elapsed().ok())
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        Ok(RemoteLogView {
-            ok: true,
-            lines: out,
-            age_s,
-        })
-    }
-
     pub(crate) fn append_local_audit(&self, value: serde_json::Value) {
         self.store.append_audit(&value);
     }
@@ -275,7 +185,11 @@ impl RemoteManager {
                 s.ended_at = None;
                 s.ending = true;
                 s.end_reason = Some("old_file_recovery".into());
-                s.local_fallback_active = false;
+                // Old-file recovery of a handed-over session must not evict the
+                // active local fallback owner. Only ordinary remote sessions drop it.
+                if !s.handed_over {
+                    s.local_fallback_active = false;
+                }
                 s.last_error = None;
                 s.last_merge_attempt_at = 0;
             }
@@ -379,7 +293,7 @@ impl RemoteManager {
 
     /// On-demand diagnosis for "why is this host not pulling segments". Read-only: performs
     /// health/task/Range probes and inspects local `.part` files without mutating either side.
-    pub async fn diagnose_pull(&self, id: &str) -> Result<PullDiagnosticReport, String> {
+    pub(super) async fn diagnose_pull_inner(&self, id: &str) -> Result<PullDiagnosticReport, String> {
         let host = self.host_by_id(id).await.ok_or_else(|| "远程主机不存在".to_string())?;
         let timing = self.liveness().await;
         let rt = self.host_runtime(id).await;

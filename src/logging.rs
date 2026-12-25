@@ -138,7 +138,7 @@ pub fn redact(input: &str) -> String {
         remaining = &remaining[after + end_rel..];
     }
     // 2) Redact header-like secrets line by line.
-    let markers = ["cookie:", "set-cookie:", "authorization:", "password=", "passwd=", "szpassword="];
+    let markers = ["cookie:", "set-cookie:", "authorization:", "password=", "passwd=", "szpassword=", "token=", "secret=", "api_key="];
     out.lines()
         .map(|line| {
             let lower = line.to_ascii_lowercase();

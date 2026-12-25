@@ -95,12 +95,13 @@ fn parse_bilibili_input(input: &str) -> Result<ParsedInput, ResolveError> {
         .trim_end_matches('.')
         .to_ascii_lowercase();
     if host != LIVE_HOST {
-        let message = if host == "b23.tv" || host.ends_with(".b23.tv") {
-            "暂不支持 B站短链，请打开直播间后粘贴 live.bilibili.com/房间号 形式的地址"
-        } else {
-            "B站直播链接的域名应为 live.bilibili.com"
-        };
-        return Err(ResolveError::InvalidInput(message.into()));
+        let is_short = ["b23.tv", "bili2233.cn"].iter().any(|suffix| host == *suffix || host.ends_with(&format!(".{suffix}")));
+        if is_short {
+            return Err(ResolveError::ShortLinkUnsupported(
+                "检测到B站分享短链，暂不支持自动解析。请打开直播间后复制地址栏链接，或使用 https://live.bilibili.com/[房间号] 添加直播间。".into(),
+            ));
+        }
+        return Err(ResolveError::InvalidInput("B站直播链接的域名应为 live.bilibili.com".into()));
     }
     if !url.username().is_empty() || url.password().is_some() {
         return Err(ResolveError::InvalidInput(
@@ -1171,7 +1172,6 @@ mod tests {
             "https://live.bilibili.com/-1",
             "https://space.bilibili.com/123",
             "https://www.douyin.com/123",
-            "https://b23.tv/abc",
             "https://live.bilibili.com.evil.example/123",
             "https://user:pass@live.bilibili.com/123",
             "ftp://live.bilibili.com/123",
@@ -1182,6 +1182,18 @@ mod tests {
                 matches!(err, ResolveError::InvalidInput(_)),
                 "input {input:?} should be invalid input, got {err:?}"
             );
+        }
+    }
+
+    #[test]
+    fn share_short_links_are_local_only_and_guide_to_long_link() {
+        let resolver = BilibiliResolver::new();
+        for input in ["https://b23.tv/abc123", "https://bili2233.cn/xyz", "https://www.b23.tv/abc"] {
+            let err = resolver.parse_input(input).unwrap_err();
+            assert!(matches!(err, ResolveError::ShortLinkUnsupported(_)), "{input}: {err:?}");
+            assert_eq!(err.code(), "short_link_unsupported");
+            assert!(err.to_string().contains("暂不支持自动解析"));
+            assert!(err.to_string().contains("https://live.bilibili.com/[房间号]"));
         }
     }
 

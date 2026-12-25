@@ -180,6 +180,28 @@ fn parse_douyin_input(input: &str) -> Result<ParsedInput, ResolveError> {
     let url = normalize_url(input)?;
     let host = url.host_str().unwrap_or("").to_ascii_lowercase();
 
+    // 官方分享短链只做本地识别并提示改用标准长链接，绝不联网跟随或猜测跳转结果。
+    if host == "v.douyin.com" || host.ends_with(".v.douyin.com") {
+        return Err(ResolveError::ShortLinkUnsupported(
+            "检测到抖音分享短链，暂不支持自动解析。请打开直播间后复制地址栏链接，或使用 https://live.douyin.com/[抖音号] 添加直播间。".into(),
+        ));
+    }
+
+    // 从关注列表打开的长链接：/follow/live/{web_rid}，query 中的 anchor_id 是主播用户 ID，绝不用于房间识别。
+    if host == "www.douyin.com" || host == "douyin.com" {
+        let segments: Vec<&str> = url.path().split('/').filter(|p| !p.is_empty()).collect();
+        if segments.len() == 3 && segments[0] == "follow" && segments[1] == "live" {
+            let web_rid = normalize_web_rid(segments[2]).ok_or_else(|| {
+                ResolveError::InvalidInput("抖音关注列表直播间的房间号格式不正确：仅支持字母、数字、下划线，长度 1-64".into())
+            })?;
+            return Ok(ParsedInput {
+                platform: Platform::Douyin,
+                room_key: web_rid.clone(),
+                canonical_url: format!("https://{LIVE_HOST}/{web_rid}"),
+            });
+        }
+    }
+
     if host != LIVE_HOST {
         if is_douyin_family_host(&host) {
             return Err(ResolveError::Unsupported(
@@ -1158,7 +1180,6 @@ mod tests {
         let resolver = DouyinResolver::new();
         // 短链/主页/App 分享链接：识别为抖音生态但首版不支持 -> Unsupported。
         for input in [
-            "https://v.douyin.com/iAbCdEf/",
             "https://www.douyin.com/user/MS4wLjABAAAAexample",
             "https://www.douyin.com/root/live/123",
             "https://www.iesdouyin.com/share/user/example",
@@ -1201,6 +1222,42 @@ mod tests {
             resolver.parse_input(&format!("https://live.douyin.com/{too_long}")),
             Err(ResolveError::InvalidInput(_))
         ));
+    }
+
+    #[test]
+    fn parse_input_accepts_follow_list_live_long_link_and_ignores_anchor_id() {
+        let resolver = DouyinResolver::new();
+        for input in [
+            "https://www.douyin.com/follow/live/764415684837?anchor_id=814084276627245",
+            "https://www.douyin.com/follow/live/764415684837/?anchor_id=814084276627245&from=follow",
+            "https://douyin.com/follow/live/764415684837",
+        ] {
+            let parsed = resolver.parse_input(input).unwrap_or_else(|e| panic!("{input}: {e}"));
+            assert_eq!(parsed.platform, Platform::Douyin);
+            assert_eq!(parsed.room_key, "764415684837");
+            assert_eq!(parsed.canonical_url, "https://live.douyin.com/764415684837");
+        }
+        // 关注列表路径缺少/非法房间号仍拒绝，绝不使用 query 的 anchor_id 代替。
+        for input in [
+            "https://www.douyin.com/follow/live/?anchor_id=814084276627245",
+            "https://www.douyin.com/follow/live/abc-def?anchor_id=814084276627245",
+            "https://www.douyin.com/follow/live/123/extra",
+            "https://www.douyin.com/live/123",
+        ] {
+            assert!(resolver.parse_input(input).is_err(), "{input} should fail");
+        }
+    }
+
+    #[test]
+    fn share_short_links_are_local_only_and_guide_to_long_link() {
+        let resolver = DouyinResolver::new();
+        for input in ["https://v.douyin.com/TBdB-XUCc34/", "https://v.douyin.com/ajY-6ZDPOw4/", "https://sub.v.douyin.com/x"] {
+            let err = resolver.parse_input(input).unwrap_err();
+            assert!(matches!(err, ResolveError::ShortLinkUnsupported(_)), "{input}: {err:?}");
+            assert_eq!(err.code(), "short_link_unsupported");
+            assert!(err.to_string().contains("暂不支持自动解析"));
+            assert!(err.to_string().contains("https://live.douyin.com/[抖音号]"));
+        }
     }
 
     // ----- 请求构造 -----

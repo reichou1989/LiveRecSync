@@ -52,21 +52,51 @@ fn init_logging(path: &std::path::Path) {
     }
 }
 
-const TASK_LOG_MAX_BYTES: u64 = 1024 * 1024;
-const TASK_LOG_KEEP_FILES: usize = 2;
-
-fn rotate_task_log(path: &std::path::Path) {
+fn rotate_task_log(path: &std::path::Path, keep_files_total: usize) {
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("task.log");
-    for i in (1..=TASK_LOG_KEEP_FILES).rev() {
+    let archives = keep_files_total.saturating_sub(1).min(10);
+    if archives == 0 {
+        // One total slot: rotating means starting the active file over in place.
+        let _ = OpenOptions::new().write(true).truncate(true).open(path);
+        return;
+    }
+    for i in (1..=archives).rev() {
         let dst = path.with_file_name(format!("{name}.{i}"));
         let src = if i == 1 { path.to_path_buf() } else { path.with_file_name(format!("{name}.{}", i - 1)) };
-        if i == TASK_LOG_KEEP_FILES && dst.exists() {
+        if i == archives && dst.exists() {
             let _ = std::fs::remove_file(&dst);
         }
         if src.exists() {
             let _ = std::fs::rename(&src, &dst);
         }
     }
+}
+
+/// Write one complete sanitized line. Redaction happens BEFORE bytes reach disk;
+/// CR/LF are normalized into real rows and very long terminal progress lines are
+/// bounded so the panel can always render them without a giant wall of text.
+fn emit_task_log_line(
+    writer: &mut std::fs::File,
+    size: &mut u64,
+    raw: &[u8],
+    too_long: bool,
+) {
+    let text = String::from_utf8_lossy(raw);
+    let clean = liverecsync::log_utils::strip_ansi(text.trim_end_matches(['\r', '\n']));
+    let clean = clean.trim_end();
+    if clean.is_empty() { return; }
+    let mut redacted = liverecsync::logging::redact(clean);
+    if too_long {
+        let mut shortened: String = redacted.chars().take(32768).collect();
+        shortened.push_str(" …[单行过长已截断]");
+        redacted = shortened;
+    }
+    let out = format!("{redacted}\n");
+    if writer.write_all(out.as_bytes()).is_err() {
+        // Keep draining FFmpeg stderr even if the log file is temporarily unwritable.
+        return;
+    }
+    *size = size.saturating_add(out.len() as u64);
 }
 
 /// Independent per-task log keeper process. It remains alive across Agent hot
@@ -82,8 +112,11 @@ fn run_task_log_helper(args: &[String]) -> i32 {
     if let Some(parent) = log_path.parent() {
         let _ = fs::create_dir_all(parent);
     }
-    if fs::metadata(&log_path).map(|m| m.len() >= TASK_LOG_MAX_BYTES).unwrap_or(false) {
-        rotate_task_log(&log_path);
+    let policy_root = log_path.parent().and_then(|p| p.parent()).map(std::path::Path::to_path_buf);
+    let policy = || policy_root.as_deref().map(liverecsync::remote::ui::load_policy).unwrap_or_default();
+    let mut limits = policy();
+    if fs::metadata(&log_path).map(|m| m.len() >= limits.max_file_bytes).unwrap_or(false) {
+        rotate_task_log(&log_path, limits.keep_files);
     }
     let open_writer = || -> std::io::Result<std::fs::File> {
         OpenOptions::new().create(true).append(true).open(&log_path)
@@ -114,36 +147,46 @@ fn run_task_log_helper(args: &[String]) -> i32 {
         None => return 1,
     };
     let mut buf = [0u8; 8192];
+    let mut pending: Vec<u8> = Vec::new();
+    let mut too_long = false;
+    let rotate_and_reopen = |writer: &mut std::fs::File, log_path: &std::path::Path, limits: &mut liverecsync::remote::ui::TaskLogPolicy| -> bool {
+        let _ = writer.flush();
+        let _ = writer.flush();
+        *limits = policy();
+        rotate_task_log(log_path, limits.keep_files);
+        match open_writer() {
+            Ok(f) => { *writer = f; true }
+            Err(_) => false,
+        }
+    };
     loop {
         match stderr.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
-                if writer.write_all(&buf[..n]).is_err() {
-                    // Keep draining even if the log file is temporarily unwritable
-                    // so FFmpeg can never block on a full pipe.
-                    continue;
-                }
-                size = size.saturating_add(n as u64);
-                if size >= TASK_LOG_MAX_BYTES {
-                    let _ = writer.flush();
-                    drop(writer);
-                    rotate_task_log(&log_path);
-                    match open_writer() {
-                        Ok(f) => {
-                            writer = f;
-                            size = 0;
+                for &b in &buf[..n] {
+                    if b == b'\n' || b == b'\r' {
+                        if !pending.is_empty() {
+                            emit_task_log_line(&mut writer, &mut size, &pending, too_long);
+                            pending.clear();
+                            too_long = false;
+                            if size >= limits.max_file_bytes {
+                                if !rotate_and_reopen(&mut writer, &log_path, &mut limits) { return 1; }
+                                size = 0;
+                            }
                         }
-                        Err(_) => {
-                            // Retry opening lazily on next write chunk.
-                            writer = match open_writer() { Ok(f) => f, Err(_) => return 1 };
-                            size = 0;
-                        }
+                    } else if b != 0 {
+                        pending.push(b);
+                        if pending.len() >= 393216 { too_long = true; }
+                        if pending.len() >= 65536 && !too_long { pending.truncate(32768); too_long = true; }
                     }
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(_) => break,
         }
+    }
+    if !pending.is_empty() {
+        emit_task_log_line(&mut writer, &mut size, &pending, too_long);
     }
     let _ = writer.flush();
     match child.wait() {

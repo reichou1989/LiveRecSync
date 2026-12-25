@@ -5,7 +5,6 @@ use chrono::Utc;
 use serde_json::{json, Value};
 
 use crate::engine::AppState;
-use crate::logging::redact;
 use crate::models::Settings;
 use super::clean::RETRY_COOLDOWN_SECS;
 use super::flow::{translate_detailed, translate_with_context};

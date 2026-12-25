@@ -18,6 +18,7 @@ impl RemoteManager {
                 .unwrap_or_else(|e| e.into_inner())
                 .retain(|_, v| Arc::strong_count(v) > 1);
             self.check_offline_fallbacks().await;
+            self.maintain_quarantine_reviews().await;
             reconcile_tick = reconcile_tick.wrapping_add(1);
             if reconcile_tick % 12 == 0 {
                 let now = now_ts();

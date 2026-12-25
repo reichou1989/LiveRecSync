@@ -30,6 +30,8 @@ const LOGS_JS: &str = include_str!("../web/static/logs.js");
 const ROOMS_JS: &str = include_str!("../web/static/rooms.js");
 const RECORDINGS_JS: &str = include_str!("../web/static/recordings.js");
 const REMOTE_HOSTS_VIEW_JS: &str = include_str!("../web/static/remote_hosts_view.js");
+const SELF_CHECK_JS: &str = include_str!("../web/static/self_check.js");
+const NOTIFICATIONS_JS: &str = include_str!("../web/static/notifications.js");
 const BOOT_JS: &str = include_str!("../web/static/boot.js");
 const TRIM_SDK_JS: &str = include_str!("../web/static/vendor/trim-web-app.js");
 const STYLE_CSS: &str = include_str!("../web/static/style.css");
@@ -86,6 +88,22 @@ fn api_routes() -> Router<Arc<AppState>> {
         .route("/covers/{id}", get(cover_image))
         .route("/translate/test", post(translate_test))
         .route("/logs", get(logs))
+        .route("/logs/stats", get(logs_stats))
+        .route("/logs/clear", post(logs_clear))
+        .route("/logs/save", post(logs_save))
+        .route("/notifications", get(notifications_list))
+        .route("/notifications/catalog", get(notifications_catalog))
+        .route("/notifications/publish", post(notifications_publish))
+        .route("/notifications/resolve-test", post(notifications_resolve_test))
+        .route("/notifications/test/clear", post(notifications_clear_test))
+        .route("/notifications/{id}/read", post(notifications_read))
+        .route("/notifications/{id}/acknowledge", post(notifications_acknowledge))
+        .route("/onboarding", get(onboarding_state))
+        .route("/onboarding/directory/confirm", post(onboarding_confirm_directory))
+        .route("/onboarding/step", post(onboarding_step))
+        .route("/onboarding/skip", post(onboarding_skip))
+        .route("/onboarding/complete", post(onboarding_complete))
+        .route("/onboarding/restart", post(onboarding_restart))
         .route("/ffmpeg", get(ffmpeg_info))
         .route("/system", get(system_info))
 }
@@ -143,6 +161,8 @@ async fn static_asset(Path(path): Path<String>) -> Response {
         "rooms.js" => asset_response("application/javascript; charset=utf-8", ROOMS_JS.as_bytes().to_vec()),
         "recordings.js" => asset_response("application/javascript; charset=utf-8", RECORDINGS_JS.as_bytes().to_vec()),
         "remote_hosts_view.js" => asset_response("application/javascript; charset=utf-8", REMOTE_HOSTS_VIEW_JS.as_bytes().to_vec()),
+        "self_check.js" => asset_response("application/javascript; charset=utf-8", SELF_CHECK_JS.as_bytes().to_vec()),
+        "notifications.js" => asset_response("application/javascript; charset=utf-8", NOTIFICATIONS_JS.as_bytes().to_vec()),
         "boot.js" => asset_response("application/javascript; charset=utf-8", BOOT_JS.as_bytes().to_vec()),
         "vendor/trim-web-app.js" => asset_response("application/javascript; charset=utf-8", TRIM_SDK_JS.as_bytes().to_vec()),
         "style.css" => asset_response("text/css; charset=utf-8", STYLE_CSS.as_bytes().to_vec()),
@@ -505,6 +525,347 @@ async fn logs(State(state): State<Arc<AppState>>, Query(q): Query<LogsQuery>) ->
         .map(|d| d.as_secs())
         .unwrap_or(0);
     Json(json!({"ok": true, "file": label, "lines": lines, "age_s": age, "truncated": truncated})).into_response()
+}
+
+fn app_log_kind(name: &str) -> (&'static str, bool) {
+    let (base, archive) = match name.rsplit_once('.') {
+        Some((b, suffix)) if !suffix.is_empty() && suffix.chars().all(|c| c.is_ascii_digit()) => (b, true),
+        _ => (name, false),
+    };
+    let group = if base == "app.log" { "app" }
+        else if base == "translation.log" { "translation" }
+        else if base == "remote.log" || (base.starts_with("components-") && base.ends_with(".log")) { "remote" }
+        else if base.starts_with("hysteria-") && base.ends_with(".log") { "tunnel" }
+        else if base == "launcher.log" { "launcher" }
+        else if base.starts_with("room-") && base.ends_with(".log") { "rooms" }
+        else if base == "remote_audit.jsonl" { "audit" }
+        else if base.ends_with(".log") || base.ends_with(".jsonl") { "other" }
+        else { "ignore" };
+    (group, archive)
+}
+
+fn collect_app_log_files(state: &AppState) -> Vec<(String, &'static str, bool, PathBuf, u64, u64)> {
+    let mut out = Vec::new();
+    if let Ok(rd) = fs::read_dir(&state.paths.logs_dir) {
+        for e in rd.flatten() {
+            let Ok(meta) = e.metadata() else { continue };
+            if !meta.is_file() { continue; }
+            let name = e.file_name().to_string_lossy().to_string();
+            let (group, archive) = app_log_kind(&name);
+            if group == "ignore" { continue; }
+            let modified = meta.modified().ok().and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs()).unwrap_or(0);
+            out.push((name, group, archive, e.path(), meta.len(), modified));
+        }
+    }
+    // Remote operation audit lives in remote/remote_audit.jsonl, outside logs/.
+    let audit = state.remote.store.audit_path();
+    let parent = audit.parent();
+    let base = audit.file_name().and_then(|s| s.to_str()).unwrap_or("remote_audit.jsonl");
+    if let Some(parent) = parent {
+        if let Ok(rd) = fs::read_dir(parent) {
+            for e in rd.flatten() {
+                let name = e.file_name().to_string_lossy().to_string();
+                let archive = name.strip_prefix(base).map(|s| s.starts_with('.') && s[1..].chars().all(|c| c.is_ascii_digit()) && s.len() > 1).unwrap_or(false);
+                if name != base && !archive { continue; }
+                let Ok(meta) = e.metadata() else { continue };
+                if !meta.is_file() { continue; }
+                let modified = meta.modified().ok().and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs()).unwrap_or(0);
+                out.push((name, "audit", archive, e.path(), meta.len(), modified));
+            }
+        }
+    }
+    out.sort_by(|a, b| a.1.cmp(b.1).then(a.2.cmp(&b.2)).then(a.0.cmp(&b.0)));
+    out
+}
+
+fn app_log_stats_value(state: &AppState) -> Value {
+    let settings = state.store.load_settings();
+    let policy = crate::log_utils::AppLogPolicy::from_settings(&settings);
+    let entries = collect_app_log_files(state);
+    let groups = [
+        ("app", "应用运行日志"), ("rooms", "直播间业务日志"), ("translation", "标题翻译日志"),
+        ("remote", "远程调度与组件更新日志"), ("tunnel", "本机远程隧道日志"), ("audit", "远程操作审计"),
+        ("launcher", "启动器日志"), ("other", "其他日志"),
+    ];
+    let mut arr = Vec::new();
+    for (id, label) in groups {
+        let files: Vec<Value> = entries.iter().filter(|e| e.1 == id).map(|e| json!({
+            "name":e.0,"size":e.4,"modified_at":e.5,"current":!e.2,"archive":e.2
+        })).collect();
+        let total: u64 = entries.iter().filter(|e| e.1 == id).map(|e| e.4).sum();
+        let active: u64 = entries.iter().filter(|e| e.1 == id && !e.2).map(|e| e.4).sum();
+        let last = entries.iter().filter(|e| e.1 == id).map(|e| e.5).max().unwrap_or(0);
+        let bases: std::collections::HashSet<String> = entries.iter().filter(|e| e.1 == id).map(|e| {
+            match e.0.rsplit_once('.') {
+                Some((b, suffix)) if !suffix.is_empty() && suffix.chars().all(|c| c.is_ascii_digit()) => b.to_string(),
+                _ => e.0.clone(),
+            }
+        }).collect();
+        arr.push(json!({"id":id,"label":label,"file_count":files.len(),"total_bytes":total,"active_bytes":active,
+            "last_modified":last,"files":files,"logical_files":bases.len()}));
+    }
+    let total_bytes: u64 = entries.iter().map(|e| e.4).sum();
+    json!({"ok":true,"groups":arr,"total_bytes":total_bytes,"file_count":entries.len(),
+        "policy":{"mode":policy.mode,"max_bytes":policy.max_bytes,"max_bytes_mb":settings.log_max_bytes_mb,
+            "max_days":settings.log_max_days,"max_files_total":policy.max_files_total,
+            "description":"同一类日志最多保留的文件槽位数，含正在写入的文件；保留历史文件数标题沿用旧名称"}})
+}
+
+async fn logs_stats(State(state): State<Arc<AppState>>) -> Json<Value> {
+    Json(app_log_stats_value(&state))
+}
+
+#[derive(Deserialize, Default)]
+struct LogClearBody { group: Option<String> }
+
+async fn logs_clear(State(state): State<Arc<AppState>>, Json(body): Json<LogClearBody>) -> Response {
+    let group = body.group.unwrap_or_default();
+    let valid = ["app", "rooms", "translation", "remote", "tunnel", "audit", "launcher", "other"];
+    if group != "all" && !valid.contains(&group.as_str()) { return bad_request("不支持清理该日志类型"); }
+    let entries = collect_app_log_files(&state);
+    let mut removed_files = 0u64;
+    let mut cleared_active = 0u64;
+    let mut freed_bytes = 0u64;
+    for (name, kind, archive, path, size, _) in entries {
+        if group != "all" && kind != group { continue; }
+        if archive {
+            if fs::remove_file(&path).is_ok() { removed_files += 1; freed_bytes += size; }
+        } else if fs::OpenOptions::new().write(true).open(&path).and_then(|f| f.set_len(0)).is_ok() {
+            cleared_active += 1;
+            freed_bytes += size;
+            let _ = name;
+        }
+    }
+    if group == "audit" || group == "all" {
+        state.remote.append_local_audit(json!({"event":"manual_log_clear","ts":chrono::Utc::now().timestamp(),"group":group,"freed_bytes":freed_bytes}));
+    }
+    if group == "app" || group == "all" {
+        tracing::info!(target: "liverecsync", group = %group, freed_bytes, "管理员手动清理了本机日志");
+    }
+    let message = format!("清理完成：删除 {removed_files} 个旧文件，清空 {cleared_active} 个当前日志文件，释放 {freed_bytes} 字节");
+    Json(json!({"ok":true,"message":message,"removed_files":removed_files,"cleared_active":cleared_active,"freed_bytes":freed_bytes,"stats":app_log_stats_value(&state)})).into_response()
+}
+
+#[derive(Deserialize, Default)]
+struct LogSaveBody { group: Option<String> }
+
+static SAVE_LOCAL_LOGS_LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+
+async fn logs_save(State(state): State<Arc<AppState>>, Json(body): Json<LogSaveBody>) -> Response {
+    let group = body.group.unwrap_or_default();
+    let labels = [("app","应用运行日志"),("rooms","直播间业务日志"),("translation","标题翻译日志"),("remote","远程调度与组件日志"),("tunnel","本机远程隧道日志"),("audit","远程操作审计"),("launcher","启动器日志"),("other","其他日志")];
+    if group != "all" && !labels.iter().any(|(id,_)| *id == group) { return bad_request("不支持的日志保存类型"); }
+    let save_lock = SAVE_LOCAL_LOGS_LOCK.get_or_init(|| tokio::sync::Mutex::new(()));
+    let _save_guard = match save_lock.try_lock() {
+        Ok(g) => g,
+        Err(_) => return (StatusCode::CONFLICT, Json(json!({"ok":false,"error":"已有本机日志保存任务正在进行，请等待完成后再试","code":"save_busy"}))).into_response(),
+    };
+    let selected: Vec<_> = collect_app_log_files(&state).into_iter().filter(|e| group == "all" || e.1 == group).collect();
+    let planned_bytes: u64 = selected.iter().map(|e| e.4).sum();
+    let root = state.active_recordings_dir().await; let dir = root.join("Logs");
+    if let Err(e) = fs::create_dir_all(&dir) { return bad_request(format!("创建 Logs 目录失败：{e}")); }
+    const DISK_MARGIN: u64 = 64 * 1024 * 1024;
+    let space_dir = dir.clone();
+    let available = match tokio::task::spawn_blocking(move || fs2::available_space(&space_dir)).await {
+        Ok(Ok(v)) => v,
+        _ => return bad_request("无法读取 Logs 目录剩余空间，已取消保存以保护磁盘"),
+    };
+    if available < planned_bytes.saturating_add(DISK_MARGIN) {
+        return bad_request(format!("Logs 所在磁盘余量不足：需要至少为本次日志包和 64 MiB 安全余量留出空间（当前可用 {:.2} GiB）", available as f64 / 1024.0 / 1024.0 / 1024.0));
+    }
+    let now = chrono::Local::now();
+    let label = labels.iter().find(|(id,_)| *id == group).map(|(_,l)| *l).unwrap_or("全部本机日志");
+    let stamp = now.format("%Y%m%d-%H%M%S").to_string();
+    let base = format!("App_本机_{label}_{stamp}");
+    let target = crate::zip_util::unique_archive_path(&dir, &base);
+    let tmp = dir.join(format!(".AppLogs-{}.part", uuid::Uuid::new_v4().simple()));
+    let journal_dir = state.remote.store.root.join("task-journal");
+    let created_at = now.to_rfc3339();
+    let display_time = now.format("%Y-%m-%d %H:%M:%S").to_string();
+    let group_build = group.clone();
+    let label_build = label.to_string();
+    let tmp_build = tmp.clone();
+    let target_build = target.clone();
+    let built = tokio::task::spawn_blocking(move || -> Result<(PathBuf, u64, usize), String> {
+        let build = || -> Result<(u64, usize), String> {
+            let file = fs::File::create(&tmp_build).map_err(|e| format!("创建日志归档临时文件失败：{e}"))?;
+            let mut zw = crate::zip_util::ZipWriter::new(file);
+            let mut meta = Vec::new();
+            let mut original_total = 0u64;
+            for (name, kind, archive, path, _size, modified) in selected {
+                if !path.is_file() { continue; }
+                let rel = format!("{kind}/{name}");
+                let (orig, included) = zw.add_redacted_file(&rel, &path)?;
+                original_total = original_total.saturating_add(orig);
+                meta.push(json!({"path":rel,"size":orig,"included_bytes":included,"modified_at":modified,"archive":archive}));
+            }
+            if group_build == "all" {
+                if let Ok(rd) = fs::read_dir(&journal_dir) {
+                    let mut events: Vec<(String, PathBuf)> = rd.flatten().filter_map(|e| {
+                        let name = e.file_name().to_string_lossy().to_string();
+                        if !name.ends_with(".jsonl") || name.contains('/') || name.contains('\\') { return None; }
+                        let p = e.path();
+                        if !p.is_file() { return None; }
+                        Some((name, p))
+                    }).collect();
+                    events.sort_by(|a, b| a.0.cmp(&b.0));
+                    for (name, path) in events {
+                        let rel = format!("events/{name}");
+                        let (orig, included) = zw.add_redacted_file(&rel, &path)?;
+                        original_total = original_total.saturating_add(orig);
+                        meta.push(json!({"path":rel,"size":orig,"included_bytes":included}));
+                    }
+                }
+            }
+            let manifest = json!({"format":"liverecsync-log-archive-v1","source":"App","app_version":APP_VERSION,"group":group_build,"label":label_build,
+                "created_at":created_at,"redacted":true,"streamed":true,"uncompressed_original_bytes":original_total,"files":meta});
+            let txt = format!("Liverecsync App 本机日志保存包\n保存时间：{}\nApp {}\n类型：{}\n文件数：{}\n原始大小：{} 字节\n说明：导出时逐行再次脱敏，不包含配置、密钥、Cookie 或任意其他业务文件；ZIP 流式写入临时文件，完成后才原子改名，失败自动清理临时文件。\n", display_time, APP_VERSION, label_build, meta.len(), original_total);
+            zw.add_entry("manifest.txt", txt.as_bytes())?;
+            let manifest_bytes = serde_json::to_vec_pretty(&manifest).map_err(|e| format!("序列化日志清单失败：{e}"))?;
+            zw.add_entry("manifest.json", &manifest_bytes)?;
+            let file = zw.finish()?;
+            file.sync_all().map_err(|e| format!("刷新日志归档失败：{e}"))?;
+            drop(file);
+            let bytes = fs::metadata(&tmp_build).map(|m| m.len()).unwrap_or(0);
+            Ok((bytes, meta.len()))
+        };
+        match build() {
+            Ok((bytes, files)) => {
+                if let Err(e) = fs::rename(&tmp_build, &target_build) {
+                    let _ = fs::remove_file(&tmp_build);
+                    return Err(format!("完成日志归档失败：{e}"));
+                }
+                Ok((target_build, bytes, files))
+            }
+            Err(e) => { let _ = fs::remove_file(&tmp_build); Err(e) }
+        }
+    }).await;
+    let (target, zip_bytes, _file_count) = match built {
+        Ok(Ok(v)) => v,
+        Ok(Err(e)) => return bad_request(e),
+        Err(e) => { let _ = fs::remove_file(&tmp); return bad_request(format!("日志归档任务异常结束：{e}")); }
+    };
+    state.remote.append_local_audit(json!({"event":"logs_saved","actor":"user","timestamp":chrono::Utc::now().timestamp(),"source":"app","group":group,"file":target.display().to_string(),"bytes":zip_bytes}));
+    Json(json!({"ok":true,"message":format!("已保存到 {}（{} 字节）",target.display(),zip_bytes),"path":target.display().to_string(),"bytes":zip_bytes})).into_response()
+}
+
+#[derive(Deserialize, Default)]
+struct NotificationQuery {
+    #[serde(default)]
+    after_low: Option<u64>,
+}
+
+async fn notifications_list(State(state): State<Arc<AppState>>, Query(q): Query<NotificationQuery>) -> Json<Value> {
+    state.notifications.reconcile_app(&state).await;
+    Json(serde_json::to_value(state.notifications.snapshot(q.after_low)).unwrap_or_else(|_| json!({"ok":false,"error":"通知序列化失败"})))
+}
+
+async fn notifications_catalog() -> Json<Value> {
+    Json(json!({
+        "ok": true,
+        "schema": crate::notifications::NOTIFICATION_SCHEMA,
+        "policy_note": "优先级由通知模块按事件类型统一裁定；外部未登记组件的高优先级建议最多按中优先级处理。",
+        "groups": crate::notifications::NotificationService::catalog(),
+    }))
+}
+
+async fn notifications_publish(State(state): State<Arc<AppState>>, payload: Result<Json<crate::notifications::PublishInput>, JsonRejection>) -> Response {
+    let input = match parse_json(payload) { Ok(v) => v, Err(r) => return r };
+    match state.notifications.publish(input) {
+        Ok(outcome) => Json(serde_json::to_value(outcome).unwrap_or_default()).into_response(),
+        Err(e) => bad_request(e),
+    }
+}
+
+async fn notifications_read(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
+    match state.notifications.mark_read(&id) {
+        Ok(rec) => Json(json!({"ok":true,"notification":rec})).into_response(),
+        Err(e) => bad_request(e),
+    }
+}
+
+async fn notifications_acknowledge(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
+    match state.notifications.acknowledge(&id) {
+        Ok(rec) => Json(json!({"ok":true,"notification":rec})).into_response(),
+        Err(e) => bad_request(e),
+    }
+}
+
+async fn notifications_resolve_test(State(state): State<Arc<AppState>>, Json(body): Json<Value>) -> Response {
+    let key = body.get("key").and_then(|v| v.as_str()).unwrap_or("");
+    if !key.starts_with("test:") { return bad_request("只能处理测试通知"); }
+    match state.notifications.resolve_test_by_key(key) {
+        Ok(resolved) => Json(json!({"ok":true,"resolved":resolved})).into_response(),
+        Err(e) => bad_request(e),
+    }
+}
+
+async fn notifications_clear_test(State(state): State<Arc<AppState>>) -> Response {
+    match state.notifications.clear_test() {
+        Ok(removed) => Json(json!({"ok":true,"removed":removed,"message":format!("已清除 {removed} 条测试通知")})).into_response(),
+        Err(e) => bad_request(e),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// First-run / upgrade guide state. The missing state file is the first-run marker.
+// ---------------------------------------------------------------------------------------------
+
+fn onboarding_result(result: Result<crate::onboarding::OnboardingView, crate::onboarding::OnboardingError>) -> Response {
+    match result {
+        Ok(view) => Json(json!({"ok": true, "onboarding": view})).into_response(),
+        Err(e) => {
+            let status = if matches!(e, crate::onboarding::OnboardingError::Io(_)) { StatusCode::INTERNAL_SERVER_ERROR } else { StatusCode::CONFLICT };
+            api_error(status, e.code(), e.message())
+        }
+    }
+}
+
+async fn onboarding_state(State(state): State<Arc<AppState>>) -> Json<Value> {
+    Json(json!({"ok": true, "onboarding": state.onboarding.view()}))
+}
+
+/// Confirms the currently active recording directory. Custom selection is authorized through
+/// `PUT /api/storage/recording-dir`; choosing the default shared directory is already active.
+/// This endpoint verifies the directory exists and is writable before unlocking step 2.
+async fn onboarding_confirm_directory(State(state): State<Arc<AppState>>) -> Response {
+    let current = state.active_recordings_dir().await;
+    if let Err(e) = fs::create_dir_all(&current) {
+        return api_error(StatusCode::BAD_REQUEST, "directory_unavailable", format!("录像目录不可用：{e}"));
+    }
+    if !fs::metadata(&current).map(|m| m.is_dir()).unwrap_or(false) {
+        return api_error(StatusCode::BAD_REQUEST, "directory_unavailable", "录像目录不存在或不是目录，请重新选择。");
+    }
+    let probe = current.join(format!(".lr-onboarding-write-check-{}", uuid::Uuid::new_v4().simple()));
+    let writable = fs::OpenOptions::new().write(true).create_new(true).open(&probe).map(|f| {
+        drop(f);
+        let _ = fs::remove_file(&probe);
+        true
+    }).unwrap_or(false);
+    if !writable {
+        let _ = fs::remove_file(&probe);
+        return api_error(StatusCode::BAD_REQUEST, "directory_unavailable", "录像目录不可写，请重新选择或检查目录授权。");
+    }
+    let is_custom = current != state.paths.recordings_dir;
+    onboarding_result(state.onboarding.confirm_directory(&current.display().to_string(), is_custom))
+}
+
+async fn onboarding_step(State(state): State<Arc<AppState>>, payload: Result<Json<Value>, JsonRejection>) -> Response {
+    let body = match parse_json(payload) { Ok(v) => v, Err(r) => return r };
+    let Some(target) = body.get("to").and_then(|v| v.as_u64()).filter(|n| (1..=4).contains(n)) else { return bad_request("目标引导步骤无效"); };
+    onboarding_result(state.onboarding.go_to(target as u8))
+}
+
+async fn onboarding_skip(State(state): State<Arc<AppState>>) -> Response {
+    onboarding_result(state.onboarding.skip())
+}
+
+async fn onboarding_complete(State(state): State<Arc<AppState>>) -> Response {
+    onboarding_result(state.onboarding.complete())
+}
+
+async fn onboarding_restart(State(state): State<Arc<AppState>>) -> Response {
+    onboarding_result(state.onboarding.restart())
 }
 
 async fn ffmpeg_info(State(state): State<Arc<AppState>>) -> Json<Value> {

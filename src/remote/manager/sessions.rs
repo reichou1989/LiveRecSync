@@ -5,6 +5,7 @@ fn build_create_request(
     host: &RemoteHost,
     settings: &crate::models::Settings,
     resolution: &RoomResolution,
+    room: &Room,
 ) -> Result<CreateTaskRequest, AgentCallError> {
     let Some(stream) = resolution.stream.as_ref() else {
         return Err(AgentCallError { status: None, code: "no_stream".into(), message: "无可用直播流".into() });
@@ -17,6 +18,11 @@ fn build_create_request(
         segment_secs: settings.remote_segment_minutes.saturating_mul(60).max(1),
         min_free_bytes: gb_to_bytes(host.min_free_gb),
         reserve_bytes: RESERVED_SEGMENT_BYTES,
+        room_id: room.id.to_string(),
+        platform: room.platform.as_str().to_string(),
+        room_key: room.room_key.clone(),
+        anchor_name: if !resolution.anchor_name.trim().is_empty() { resolution.anchor_name.trim().to_string() } else { room.anchor_name.clone() },
+        display_name: if !room.alias.trim().is_empty() { room.alias.trim().to_string() } else if !resolution.anchor_name.trim().is_empty() { resolution.anchor_name.trim().to_string() } else { room.anchor_name.clone() },
     })
 }
 
@@ -149,7 +155,7 @@ impl RemoteManager {
         })?;
         let settings = state.settings.read().await.clone();
         let task_id = uuid::Uuid::new_v4().simple().to_string();
-        let req = build_create_request(&task_id, &host, &settings, resolution)?;
+        let req = build_create_request(&task_id, &host, &settings, resolution, room)?;
         let now = now_ts();
         // Persist the intent before talking to the Agent. If the HTTP response is lost after
         // the Agent started FFmpeg, the next poll can still adopt or stop the same task.
@@ -299,7 +305,11 @@ impl RemoteManager {
     }
 
     pub(crate) async fn begin_local_fallback(&self, session_id: &str, room_id: u64, reason: &str) {
-        self.mutate_session(session_id, |s| {
+        // Register ownership first so the reconcile hook invoked by mutate_session
+        // already knows the local recorder is taking over and will not publish a
+        // transient remote "stopping" state over it.
+        self.fallback_rooms.write().await.insert(room_id, FallbackRoom { session_id: session_id.to_string() });
+        let updated = self.mutate_session(session_id, |s| {
             s.ending = true;
             s.end_reason = Some(reason.to_string());
             s.handed_over = true;
@@ -314,7 +324,10 @@ impl RemoteManager {
             }
         })
         .await;
-        self.fallback_rooms.write().await.insert(room_id, FallbackRoom { session_id: session_id.to_string() });
+        if updated.is_none() {
+            self.fallback_rooms.write().await.remove(&room_id);
+            return;
+        }
         self.session_notify.notify_waiters();
     }
 
@@ -511,7 +524,7 @@ impl RemoteManager {
                     let result = match (self.client_for_host(&attempt.host_id).await, self.host_by_id(&attempt.host_id).await) {
                         (Ok((client, _, _)), Some(host)) => {
                             let settings = state.settings.read().await.clone();
-                            match build_create_request(&attempt.task_id, &host, &settings, &resolution) {
+                            match build_create_request(&attempt.task_id, &host, &settings, &resolution, &room) {
                                 Ok(req) => client.create_task(&req).await,
                                 Err(e) => Err(e),
                             }

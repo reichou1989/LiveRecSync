@@ -184,7 +184,7 @@ export function createRoomsUi(env) {
     const list = filteredRooms();
     const empty = $("#roomEmpty");
     if (empty) {
-      empty.textContent = total && !list.length ? "没有符合筛选条件的直播间" : "还没有直播间，先在上方添加一个吧";
+      empty.textContent = total && !list.length ? "没有符合筛选条件的直播间" : "还没有直播间，点击右上角“添加直播间”开始";
       empty.style.display = list.length ? "none" : "block";
     }
     const count = $("#roomCount");

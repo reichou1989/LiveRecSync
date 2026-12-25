@@ -10,7 +10,7 @@ use anyhow::{anyhow, Context, Result};
 use crate::config::AppPaths;
 use crate::crypto::SecretBox;
 
-use super::models::{RemoteHost, RemoteHostSecrets, RemoteSession};
+use super::models::{QuarantineReview, RemoteHost, RemoteHostSecrets, RemoteSession};
 
 #[derive(Clone)]
 pub struct RemoteStore {
@@ -61,6 +61,14 @@ impl RemoteStore {
 
     pub fn save_sessions(&self, sessions: &[RemoteSession]) -> Result<()> {
         write_json_atomic(&self.sessions_file, sessions)
+    }
+
+    pub fn load_quarantine_reviews(&self) -> Vec<QuarantineReview> {
+        load_json_or_default(&self.root.join("quarantine_reviews.json"))
+    }
+
+    pub fn save_quarantine_reviews(&self, reviews: &[QuarantineReview]) -> Result<()> {
+        write_json_atomic(&self.root.join("quarantine_reviews.json"), reviews)
     }
 
     fn secrets_path(&self, host_id: &str) -> PathBuf {

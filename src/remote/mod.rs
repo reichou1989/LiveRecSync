@@ -14,3 +14,4 @@ pub mod protocol;
 pub mod scheduler;
 pub mod store;
 pub mod tunnel;
+pub mod ui;
