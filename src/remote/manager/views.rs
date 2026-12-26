@@ -334,7 +334,7 @@ impl RemoteManager {
                     can_online_update: agent_can_hot_upgrade && !version_lt(current_agent, "1.0.21"),
                 },
             ];
-            let mine: Vec<&crate::remote::models::QuarantineReview> = quarantine_recent.iter().filter(|r| r.host_id == host.id && matches!(r.status.as_str(), "pending" | "recovering")).collect();
+    let mine: Vec<&crate::remote::models::QuarantineReview> = quarantine_recent.iter().filter(|r| r.host_id == host.id && (matches!(r.status.as_str(), "pending" | "recovering") || (r.status == "recovered" && r.cleanup_awaiting_confirm))).collect();
             let quarantine_pending_count = mine.len() as u32;
             let quarantine_pending_bytes = mine.iter().map(|r| r.size_bytes).sum();
             let quarantine_earliest_deadline = mine.iter().map(|r| r.deadline).filter(|d| *d > 0).min().unwrap_or(0);

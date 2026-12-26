@@ -329,7 +329,58 @@ impl AgentClient {
                 message: format!("创建下载目录失败：{e}"),
             })?;
         }
-        let append = status == StatusCode::PARTIAL_CONTENT && existing > 0;
+        // Validate resume semantics before touching the local file. A stale/incorrect
+        // Content-Range must never be appended at the wrong offset.
+        let content_length = resp
+            .headers()
+            .get(reqwest::header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<u64>().ok());
+        let expected_final: Option<u64>;
+        let append = if status == StatusCode::PARTIAL_CONTENT {
+            let raw_range = resp
+                .headers()
+                .get(reqwest::header::CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            let parsed = raw_range
+                .trim()
+                .strip_prefix("bytes ")
+                .and_then(|rest| rest.split_once('/'))
+                .and_then(|(span, total)| {
+                    let (start, end) = span.split_once('-')?;
+                    Some((start.trim().parse::<u64>().ok()?, end.trim().parse::<u64>().ok()?, total.trim().parse::<u64>().ok()?))
+                });
+            let Some((start, end, total)) = parsed else {
+                return Err(AgentCallError {
+                    status: Some(status.as_u16()),
+                    code: "bad_range".into(),
+                    message: format!("续传响应范围无效（Content-Range: {raw_range}）"),
+                });
+            };
+            if start != existing || end < start || total <= end || end >= total {
+                return Err(AgentCallError {
+                    status: Some(status.as_u16()),
+                    code: "bad_range".into(),
+                    message: format!("续传起点不一致：本地已有 {existing} 字节，远端返回 {raw_range}"),
+                });
+            }
+            let span_len = end - start + 1;
+            if let Some(len) = content_length {
+                if len != span_len {
+                    return Err(AgentCallError {
+                        status: Some(status.as_u16()),
+                        code: "bad_range".into(),
+                        message: format!("续传响应长度不一致：Content-Length {len}，Content-Range {raw_range}"),
+                    });
+                }
+            }
+            expected_final = Some(total);
+            existing > 0
+        } else {
+            expected_final = content_length;
+            false
+        };
         let mut file = if append {
             tokio::fs::OpenOptions::new().append(true).open(part_path).await
         } else {
@@ -364,6 +415,16 @@ impl AgentClient {
         }
         file.flush().await.ok();
         file.sync_all().await.ok();
+        if let Some(total) = expected_final {
+            let got = tokio::fs::metadata(part_path).await.map(|m| m.len()).unwrap_or(0);
+            if got != total {
+                return Err(AgentCallError {
+                    status: Some(status.as_u16()),
+                    code: "incomplete".into(),
+                    message: format!("下载未完整结束：本地 {got} 字节，远端声明总长 {total} 字节"),
+                });
+            }
+        }
         Ok(written)
     }
 
@@ -481,5 +542,145 @@ impl AgentClient {
                 message: format!("请求 Agent 自更新失败：{e}"),
             })?;
         Self::parse_json(resp).await
+    }
+}
+
+#[cfg(test)]
+mod download_resume_tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+    use tokio::io::AsyncReadExt;
+    use tokio::net::{TcpListener, TcpStream};
+
+    async fn read_head(stream: &mut TcpStream) -> String {
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 2048];
+        loop {
+            let n = stream.read(&mut tmp).await.unwrap_or(0);
+            if n == 0 { break; }
+            buf.extend_from_slice(&tmp[..n]);
+            if buf.windows(4).any(|w| w == b"\r\n\r\n") { break; }
+        }
+        String::from_utf8_lossy(&buf).to_string()
+    }
+
+    async fn scripted_server(responses: Vec<Vec<u8>>) -> (u16, tokio::task::JoinHandle<()>, Arc<Mutex<Vec<String>>>) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_task = seen.clone();
+        let handle = tokio::spawn(async move {
+            for resp in responses {
+                let Ok((mut socket, _)) = listener.accept().await else { break };
+                let head = read_head(&mut socket).await;
+                seen_task.lock().unwrap().push(head);
+                let _ = socket.write_all(&resp).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+        (port, handle, seen)
+    }
+
+    fn part_path(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("lr-client-resume-{tag}-{}-{}", std::process::id(), chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join("seg.part")
+    }
+
+    #[tokio::test]
+    async fn wrong_content_range_start_is_rejected_without_touching_part_then_valid_resume_succeeds() {
+        let part = part_path("range");
+        std::fs::write(&part, b"AAAA").unwrap();
+        let wrong = b"HTTP/1.1 206 Partial Content\r\nContent-Length: 4\r\nContent-Range: bytes 5-8/9\r\nConnection: close\r\n\r\nBBBB".to_vec();
+        let good = b"HTTP/1.1 206 Partial Content\r\nContent-Length: 4\r\nContent-Range: bytes 4-7/8\r\nConnection: close\r\n\r\nBBBB".to_vec();
+        let (port, server, seen) = scripted_server(vec![wrong, good]).await;
+        let client = AgentClient::new(port, "test-token").unwrap();
+        let err = client.download_segment("task-1", 1, &part).await.unwrap_err();
+        assert_eq!(err.code, "bad_range", "wrong start must be rejected before append: {err}");
+        assert!(err.message.contains("续传起点不一致"), "{}", err.message);
+        assert_eq!(std::fs::read(&part).unwrap(), b"AAAA", "wrong Content-Range must leave existing .part untouched");
+        let written = client.download_segment("task-1", 1, &part).await.unwrap();
+        assert_eq!(written, 4);
+        assert_eq!(std::fs::read(&part).unwrap(), b"AAAABBBB");
+        let heads = seen.lock().unwrap();
+        assert!(heads[0].to_ascii_lowercase().contains("range: bytes=4-"), "first request resumes from existing length");
+        assert!(heads[1].to_ascii_lowercase().contains("range: bytes=4-"), "retry after rejected range resumes from unchanged part");
+        server.abort();
+        let _ = std::fs::remove_dir_all(part.parent().unwrap());
+    }
+
+    #[tokio::test]
+    async fn full_200_response_after_partial_overwrites_from_zero() {
+        let part = part_path("full");
+        std::fs::write(&part, b"OLD").unwrap();
+        let full = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nNEWW".to_vec();
+        let (port, server, seen) = scripted_server(vec![full]).await;
+        let client = AgentClient::new(port, "test-token").unwrap();
+        let written = client.download_segment("task-1", 1, &part).await.unwrap();
+        assert_eq!(written, 4);
+        assert_eq!(std::fs::read(&part).unwrap(), b"NEWW", "200 full response must replace, not append to, the old part");
+        assert!(seen.lock().unwrap()[0].to_ascii_lowercase().contains("range: bytes=3-"));
+        server.abort();
+        let _ = std::fs::remove_dir_all(part.parent().unwrap());
+    }
+
+    #[tokio::test]
+    async fn truncated_206_keeps_received_bytes_and_next_range_resumes_to_exact_total() {
+        let part = part_path("truncated");
+        std::fs::write(&part, b"AAAA").unwrap();
+        // Declares 4 more bytes but sends only 2 before closing the connection.
+        let short = b"HTTP/1.1 206 Partial Content\r\nContent-Length: 4\r\nContent-Range: bytes 4-7/8\r\nConnection: close\r\n\r\nBB".to_vec();
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_task = seen.clone();
+        let server = tokio::spawn(async move {
+            let full = b"AAAABBBB";
+            let (mut first, _) = listener.accept().await.unwrap();
+            let head = read_head(&mut first).await;
+            seen_task.lock().unwrap().push(head);
+            let _ = first.write_all(&short).await;
+            let _ = first.shutdown().await;
+            let (mut second, _) = listener.accept().await.unwrap();
+            let head = read_head(&mut second).await;
+            let start = head
+                .lines()
+                .find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    if !k.eq_ignore_ascii_case("range") { return None; }
+                    v.trim().strip_prefix("bytes=")?.strip_suffix('-')?.parse::<usize>().ok()
+                })
+                .unwrap_or(0);
+            let body = &full[start..];
+            let resp = format!(
+                "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {}-7/8\r\nConnection: close\r\n\r\n",
+                body.len(), start
+            );
+            seen_task.lock().unwrap().push(head);
+            let _ = second.write_all(resp.as_bytes()).await;
+            let _ = second.write_all(body).await;
+            let _ = second.shutdown().await;
+        });
+        let client = AgentClient::new(port, "test-token").unwrap();
+        let err = client.download_segment("task-1", 1, &part).await.unwrap_err();
+        assert!(err.status.is_none(), "truncated body should be a transport error: {err}");
+        let kept = std::fs::read(&part).unwrap();
+        // Hyper may surface the truncation before or after delivering the two buffered bytes.
+        // Either way only already-received bytes may remain, never garbage or a reset file.
+        assert!(kept == b"AAAA" || kept == b"AAAABB", "received bytes before the drop must be kept for resume, got {kept:?}");
+        let kept_len = kept.len();
+        let written = client.download_segment("task-1", 1, &part).await.unwrap();
+        assert_eq!(std::fs::read(&part).unwrap(), b"AAAABBBB");
+        let second_head = seen.lock().unwrap()[1].to_ascii_lowercase();
+        let start = second_head
+            .lines()
+            .find_map(|l| l.strip_prefix("range: bytes=")?.strip_suffix('-')?.parse::<usize>().ok())
+            .expect("retry must send a Range header");
+        // The kept length is read from the actual retry offset (file buffering may flush the last
+        // two bytes slightly after the first read), and only that suffix may be reported as written.
+        assert!(start == kept_len || start == kept_len + 2, "retry must resume from already received bytes, got offset {start} vs kept {kept_len}");
+        assert_eq!(written, (8 - start) as u64);
+        server.abort();
+        let _ = std::fs::remove_dir_all(part.parent().unwrap());
     }
 }

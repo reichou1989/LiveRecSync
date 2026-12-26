@@ -712,6 +712,27 @@ pub struct QuarantineReview {
     pub resolved_at: Option<i64>,
     #[serde(default)]
     pub source_cleanup_pending: bool,
+    /// SHA-256 / size of the actual local `.bad` evidence bytes (NOT the Agent's
+    /// original metadata). Used as the reference for manual raw recovery.
+    #[serde(default)] pub evidence_sha256: Option<String>,
+    #[serde(default)] pub evidence_size: Option<u64>,
+    /// None for legacy validated recovery, otherwise manual_raw_*.
+    #[serde(default)] pub recovery_mode: Option<String>,
+    #[serde(default)] pub recovered_sha256: Option<String>,
+    #[serde(default)] pub recovered_size: Option<u64>,
+    /// Manual raw retention never guarantees playability/merge suitability.
+    #[serde(default)] pub raw_unverified: bool,
+    #[serde(default)] pub evidence_matches: Option<bool>,
+    /// Raw recovery waits for explicit cleanup confirmation; if never confirmed,
+    /// maintenance falls back to the existing quarantine deadline cleanup.
+    #[serde(default)] pub cleanup_awaiting_confirm: bool,
+    #[serde(default)] pub cleanup_confirmed_at: Option<i64>,
+    /// A downloaded file that differs from `.bad` is kept for an explicit
+    /// "save current download anyway" decision instead of overwriting evidence.
+    #[serde(default)] pub raw_download_path: Option<String>,
+    #[serde(default)] pub raw_download_sha256: Option<String>,
+    #[serde(default)] pub raw_download_size: Option<u64>,
+    #[serde(default)] pub raw_download_matches_evidence: Option<bool>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

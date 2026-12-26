@@ -36,6 +36,8 @@ pub fn routes() -> Router<Arc<AppState>> {
         .route("/remote-hosts/{id}/task-journal", get(task_journal))
         .route("/remote-hosts/{id}/quarantine/{task_id}/{seq}/pull", post(pull_quarantine))
         .route("/remote-hosts/{id}/quarantine/{task_id}/{seq}/destroy", post(destroy_quarantine))
+        .route("/remote-hosts/{id}/quarantine/{task_id}/{seq}/cleanup", post(cleanup_quarantine))
+        .route("/remote-hosts/{id}/quarantine/{task_id}/{seq}/force-raw", post(force_raw_quarantine))
         .route("/remote-hosts/{id}/old-files/{task_id}/pull", post(pull_old_file))
         .route("/remote-hosts/{id}/old-files/{task_id}/destroy", post(destroy_old_file))
         .route("/remote-feature", post(set_remote_feature))
@@ -431,6 +433,20 @@ async fn pull_quarantine(State(state): State<Arc<AppState>>, Path((id, task_id, 
 
 async fn destroy_quarantine(State(state): State<Arc<AppState>>, Path((id, task_id, seq)): Path<(String, String, u32)>) -> Response {
     match state.remote.destroy_quarantine_review(&id, &task_id, seq).await {
+        Ok(message) => Json(json!({"ok":true,"message":message})).into_response(),
+        Err(e) => bad(e),
+    }
+}
+
+async fn cleanup_quarantine(State(state): State<Arc<AppState>>, Path((id, task_id, seq)): Path<(String, String, u32)>) -> Response {
+    match state.remote.confirm_quarantine_cleanup(&id, &task_id, seq).await {
+        Ok(message) => Json(json!({"ok":true,"message":message})).into_response(),
+        Err(e) => bad(e),
+    }
+}
+
+async fn force_raw_quarantine(State(state): State<Arc<AppState>>, Path((id, task_id, seq)): Path<(String, String, u32)>) -> Response {
+    match state.remote.force_save_manual_raw(&id, &task_id, seq).await {
         Ok(message) => Json(json!({"ok":true,"message":message})).into_response(),
         Err(e) => bad(e),
     }

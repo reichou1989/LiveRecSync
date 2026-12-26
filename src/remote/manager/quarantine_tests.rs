@@ -475,6 +475,7 @@ fn sample_review(host_id: &str, task_id: &str, seq: u32, status: &str, now: i64)
         recovered_path: None,
         resolved_at: None,
         source_cleanup_pending: false,
+        ..Default::default()
     }
 }
 
@@ -803,7 +804,7 @@ async fn notify_failure_is_nonblocking_and_retried_by_maintenance() {
     let seg2 = fx_segment(2, task_id, 2, host_id, &fx, SegmentSyncState::Pending);
     manager.sessions.write().await.push(session_fixture(sid, task_id, host_id, &base, now - 100, vec![seg1, seg2]));
     let evidence_src = base.join("evidence-src.bad");
-    fs::write(&evidence_src, b"bad-evidence").unwrap();
+    fs::write(&evidence_src, &fx.bytes).unwrap();
 
     // Registration must return immediately even though the Agent report hangs for 1.5s.
     let t = Instant::now();
@@ -881,6 +882,106 @@ async fn notify_failure_is_nonblocking_and_retried_by_maintenance() {
 }
 
 // ===========================================================================
+// 19. In-flight pull protection: Agent upgrading / host judged offline does not
+//     consume the no-progress failure budget and never mis-quarantines a segment.
+// ===========================================================================
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn upgrading_or_offline_host_pauses_no_progress_counting_and_resumes_after_recovery() {
+    let base = std::env::temp_dir().join(format!("lr-q-upgrade-grace-{}", uuid::Uuid::new_v4().simple()));
+    let state = controller(&base).await;
+    let manager = state.remote.clone();
+    let token = "quarantine-test-token-0123456789";
+    let host_id = "test-host-1";
+    let task_id = "task-upgrade-grace";
+    let now = now_ts();
+    let src = b"upgrade-grace-source".to_vec();
+    let h = start_agent(&base, token, 7, vec![ended_task(task_id, now, vec![dummy_meta(1, &src, now)])], &[(task_id, 1, &src)]).await;
+    let (proxy_port, ctl, proxy_handle) = start_fault_proxy(h.port).await;
+    ctl.fail_download.store(true, Ordering::SeqCst);
+    attach_host(&manager, host_id, token, proxy_port).await;
+
+    let sid = "sess-upgrade-grace";
+    let mut sess = session_fixture(sid, task_id, host_id, &base, now - 100, vec![]);
+    sess.attempts[0].status = AttemptStatus::Recording;
+    sess.attempts[0].final_seq_known = false;
+    sess.attempts[0].last_remote_seq = 0;
+    manager.sessions.write().await.push(sess);
+
+    // Phase 1: Agent upgrade is active (verifying). Many failed downloads must not
+    // increment the streak, schedule short retries, or quarantine.
+    {
+        let mut ups = manager.upgrades.lock().unwrap();
+        ups.insert(host_id.into(), crate::remote::models::HostUpgradeStatus {
+            state: "verifying".into(), progress: 85, message: Some("等待新 Agent 上线".into()),
+            target_version: Some("1.3.2".into()), updated_at: Some(now),
+        });
+    }
+    for i in 0..7 {
+        manager.process_pull_session(sid).await;
+        let s = manager.session_by_id(sid).await.unwrap();
+        let seg = s.segments.get(&1).cloned().expect("segment ingested");
+        assert_eq!(seg.state, SegmentSyncState::Pending, "upgrade iteration {i}");
+        assert_eq!(seg.no_progress_failures, 0, "upgrade window must not charge no-progress failures");
+        assert!(seg.next_retry_at.is_some(), "short re-check must be scheduled during upgrade");
+        assert!(manager.quarantine_reviews().await.is_empty(), "upgrade window must not quarantine");
+        assert!(seg.last_error.as_deref().unwrap_or("").contains("升级") || seg.last_error.as_deref().unwrap_or("").contains("离线"));
+        manager.mutate_session(sid, |s| { if let Some(x) = s.segments.get_mut(&1) { x.next_retry_at = None; } }).await;
+    }
+    assert!(journal_has_stage(&manager, task_id, "pull_retry"));
+    let events = read_journal(&manager, task_id);
+    assert!(events.iter().any(|e| e.get("stage").and_then(|v| v.as_str()) == Some("pull_retry")
+        && e.pointer("/details/reason").and_then(|v| v.as_str()) == Some("host_upgrading_or_offline")), "temporary host retry should be identifiable in journal");
+
+    // Phase 2: upgrade finished, but heartbeat has judged the host offline. Still no charge.
+    manager.upgrades.lock().unwrap().remove(host_id);
+    {
+        let mut rt = manager.runtime.write().await;
+        let entry = rt.get_mut(host_id).unwrap();
+        entry.tracker.offline_marked_at = Some(now);
+    }
+    for i in 0..7 {
+        manager.process_pull_session(sid).await;
+        let s = manager.session_by_id(sid).await.unwrap();
+        let seg = s.segments.get(&1).cloned().expect("segment ingested");
+        assert_eq!(seg.state, SegmentSyncState::Pending, "offline iteration {i}");
+        assert_eq!(seg.no_progress_failures, 0, "judged-offline host must not charge no-progress failures");
+        assert!(manager.quarantine_reviews().await.is_empty(), "offline host must not quarantine segment as transfer_failed");
+        manager.mutate_session(sid, |s| { if let Some(x) = s.segments.get_mut(&1) { x.next_retry_at = None; } }).await;
+    }
+
+    // Phase 3: host is online again. Normal no-progress accounting and final quarantine
+    // behavior must be unchanged.
+    {
+        let mut rt = manager.runtime.write().await;
+        let entry = rt.get_mut(host_id).unwrap();
+        entry.tracker.success(now_ts());
+        entry.tracker.offline_marked_at = None;
+        entry.tunnel_state = "connected".into();
+    }
+    for i in 0..5 {
+        manager.process_pull_session(sid).await;
+        let s = manager.session_by_id(sid).await.unwrap();
+        let seg = s.segments.get(&1).cloned().expect("segment ingested");
+        if i < 4 {
+            assert_eq!(seg.state, SegmentSyncState::Pending);
+            assert_eq!(seg.no_progress_failures, i + 1, "online transfer failures resume normal accounting");
+            manager.mutate_session(sid, |s| { if let Some(x) = s.segments.get_mut(&1) { x.next_retry_at = None; } }).await;
+        }
+    }
+    let key = review_key(host_id, task_id, 1);
+    assert!(wait_for(Duration::from_secs(5), || async { get_review(&manager, &key).await.map(|r| r.reason == "transfer_failed").unwrap_or(false) }).await, "after host is online again, real repeated no-progress failures still quarantine");
+    let s = manager.session_by_id(sid).await.unwrap();
+    assert_eq!(s.segments.get(&1).unwrap().state, SegmentSyncState::MergeFailed);
+    assert_eq!(s.segments.get(&1).unwrap().no_progress_failures, 5);
+    assert!(agent_source_path(&h, task_id, 1).is_file());
+
+    proxy_handle.abort();
+    h.handle.abort();
+    let _ = fs::remove_dir_all(&base);
+}
+
+// ===========================================================================
 // 3. Manual recovery after notify failure + ACK retry (source_cleanup_pending)
 // ===========================================================================
 
@@ -905,7 +1006,7 @@ async fn manual_recovery_after_notify_failure_completes_and_ack_retry_clears_pen
     let seg = fx_segment(1, task_id, 1, host_id, &fx, SegmentSyncState::MergeFailed);
     manager.sessions.write().await.push(session_fixture(sid, task_id, host_id, &base, now - 100, vec![seg]));
     let evidence_src = base.join("evidence-src.bad");
-    fs::write(&evidence_src, b"bad-evidence").unwrap();
+    fs::write(&evidence_src, &fx.bytes).unwrap();
     manager.register_quarantine(sid, 1, "integrity_failed", "three integrity failures", Some(&evidence_src)).await;
     let key = review_key(host_id, task_id, 1);
     assert!(wait_for(Duration::from_secs(4), || async { get_review(&manager, &key).await.map(|r| r.notify_state == "failed").unwrap_or(false) }).await, "503 report settles as failed");
@@ -1119,7 +1220,7 @@ async fn manual_recovery_downloads_verifies_saves_sidecar_and_acks_source() {
     let seg = fx_segment(1, task_id, 1, host_id, &fx, SegmentSyncState::MergeFailed);
     manager.sessions.write().await.push(session_fixture(sid, task_id, host_id, &base, started_at, vec![seg]));
     let evidence_src = base.join("auto-evidence.bad");
-    fs::write(&evidence_src, b"bad-evidence-from-auto-pull").unwrap();
+    fs::write(&evidence_src, &fx.bytes).unwrap();
     let message = "连续 3 次校验失败 https://cdn.example/live.m3u8?token=SECRET_TOKEN_ABC";
     manager.register_quarantine(sid, 1, "integrity_failed", message, Some(&evidence_src)).await;
     let key = review_key(host_id, task_id, 1);
@@ -1192,91 +1293,253 @@ async fn manual_recovery_downloads_verifies_saves_sidecar_and_acks_source() {
 }
 
 // ===========================================================================
-// 6. Verification failure: no recovery file, no fake success, evidence kept, pending retry
+// 6. Manual raw rescue: evidence-matched corrupt original is saved unverified,
+//    source/evidence are retained until explicit cleanup confirmation.
 // ===========================================================================
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn manual_recovery_verification_failure_keeps_pending_without_recovery_file_and_retries() {
+async fn manual_raw_evidence_matched_saves_unverified_and_waits_for_cleanup_confirmation() {
     if !ffmpeg_ok() { eprintln!("SKIP: ffmpeg unavailable"); return; }
-    let base = std::env::temp_dir().join(format!("lr-q-manual-bad-{}", uuid::Uuid::new_v4().simple()));
+    let base = std::env::temp_dir().join(format!("lr-q-manual-raw-{}", uuid::Uuid::new_v4().simple()));
     let fx = tiny_ts(&base, "good").await;
     let mut corrupt = fx.bytes.clone();
-    corrupt[32] ^= 0xff; // same length as expected -> SHA-256 mismatch
+    corrupt[32] ^= 0xff; // metadata expects the good TS, but the quarantined original is corrupt
     let state = controller(&base).await;
     let manager = state.remote.clone();
     let token = "quarantine-test-token-0123456789";
     let host_id = "test-host-1";
-    let task_id = "task-manual-bad";
+    let task_id = "task-manual-raw";
     let now = now_ts();
     let h = start_agent(&base, token, 7, vec![ended_task(task_id, now, vec![ts_meta(1, &fx, now)])], &[(task_id, 1, &corrupt)]).await;
     attach_host(&manager, host_id, token, h.port).await;
 
-    let sid = "sess-manual-bad";
+    let sid = "sess-manual-raw";
     let seg = fx_segment(1, task_id, 1, host_id, &fx, SegmentSyncState::MergeFailed);
     manager.sessions.write().await.push(session_fixture(sid, task_id, host_id, &base, now - 100, vec![seg]));
     let evidence_src = base.join("auto-evidence.bad");
-    fs::write(&evidence_src, b"initial-bad-evidence").unwrap();
+    fs::write(&evidence_src, &corrupt).unwrap();
     manager.register_quarantine(sid, 1, "integrity_failed", "three integrity failures", Some(&evidence_src)).await;
     let key = review_key(host_id, task_id, 1);
     assert!(wait_for(Duration::from_secs(5), || async { get_review(&manager, &key).await.map(|r| r.notify_state == "confirmed").unwrap_or(false) }).await);
-    let bad_path = PathBuf::from(get_review(&manager, &key).await.unwrap().local_bad_path.unwrap());
-    assert_eq!(fs::read(&bad_path).unwrap(), b"initial-bad-evidence");
+    let before = get_review(&manager, &key).await.unwrap();
+    let bad_path = PathBuf::from(before.local_bad_path.clone().unwrap());
+    let corrupt_sha = crate::remote::merge::sha256_file(&bad_path).await.unwrap();
+    assert_eq!(before.evidence_sha256.as_deref(), Some(corrupt_sha.as_str()), "quarantine must store the actual .bad SHA-256");
+    assert_eq!(before.evidence_size, Some(corrupt.len() as u64));
 
-    let root = state.active_recordings_dir().await;
-    let recovery_root = root.join("远程失败文件");
     manager.start_manual_quarantine_pull(host_id, task_id, 1).await.unwrap();
-    assert!(wait_for(Duration::from_secs(10), || async {
-        get_review(&manager, &key).await.map(|r| r.status == "pending" && r.manual_attempts == 1 && r.last_error.is_some()).unwrap_or(false)
-    }).await, "verification failure must return the review to pending with last_error");
+    assert!(wait_for(Duration::from_secs(15), || async {
+        get_review(&manager, &key).await.map(|r| r.status == "recovered" && r.cleanup_awaiting_confirm).unwrap_or(false)
+    }).await, "manual raw recovery should save even though strict Agent metadata verification fails");
     let r = get_review(&manager, &key).await.unwrap();
-    assert_eq!(r.status, "pending");
-    assert!(r.last_error.as_deref().unwrap_or("").contains("校验失败"), "last_error: {:?}", r.last_error);
-    assert_eq!(r.recovered_path, None, "failed verification must never record recovered_path");
-    assert_eq!(r.resolved_at, None);
-    assert!(!r.source_cleanup_pending);
-    assert_eq!(r.manual_attempts, 1);
-    // No recovery directory artifacts at all; corrupt download kept only as .bad evidence.
-    if recovery_root.exists() {
-        let mut stack = vec![recovery_root.clone()];
-        let mut found = Vec::new();
-        while let Some(dir) = stack.pop() {
-            for e in fs::read_dir(&dir).unwrap().flatten() {
-                let p = e.path();
-                if p.is_dir() { stack.push(p); } else { found.push(p); }
-            }
-        }
-        assert!(found.is_empty(), "verification failure must not write recovery files: {:?}", found);
-    }
-    assert_eq!(r.local_bad_path.as_deref(), Some(bad_path.to_string_lossy().as_ref()));
-    assert!(bad_path.is_file());
-    assert_eq!(fs::read(&bad_path).unwrap(), corrupt, "bad evidence should hold the corrupt downloaded bytes");
-    let safe = key.replace(':', "_");
-    let part = state.paths.data_dir.join("remote").join("quarantine_work").join(format!("{safe}.part"));
-    assert!(!part.exists(), "failed download part moved into evidence");
-    let view = agent_view(&h, task_id).await;
-    assert!(!view.segments[0].acked, "failed verification must not ACK/delete Agent source");
-    assert!(!view.segments[0].destroyed);
-    assert_eq!(view.segments[0].quarantine.as_ref().unwrap().state, "pending_review");
-    assert_eq!(fs::read(agent_source_path(&h, task_id, 1)).unwrap(), corrupt, "Agent source untouched after failed manual recovery");
-    assert!(wait_for(Duration::from_secs(2), || async { journal_has_stage(&manager, task_id, "manual_recovery_failed") }).await, "failure event should be journaled");
-    assert!(!journal_has_stage(&manager, task_id, "manual_recovery_saved"));
-
-    // Fix the Agent source and retry: same review returns to pending and can recover.
-    fs::write(agent_source_path(&h, task_id, 1), &fx.bytes).unwrap();
-    manager.start_manual_quarantine_pull(host_id, task_id, 1).await.unwrap();
-    assert!(wait_for(Duration::from_secs(15), || async { get_review(&manager, &key).await.map(|r| r.status == "recovered" && !r.source_cleanup_pending).unwrap_or(false) }).await, "pending review must be retryable after verification failure");
-    let r = get_review(&manager, &key).await.unwrap();
-    assert_eq!(r.manual_attempts, 2);
-    assert_eq!(r.last_error, None);
+    assert_eq!(r.recovery_mode.as_deref(), Some("manual_raw_evidence_matched"));
+    assert!(r.raw_unverified);
+    assert_eq!(r.evidence_matches, Some(true));
+    assert!(r.cleanup_awaiting_confirm);
+    assert!(!r.source_cleanup_pending, "raw save must wait for confirmation instead of auto ACK");
+    assert_eq!(r.evidence_sha256.as_deref(), Some(corrupt_sha.as_str()));
+    assert_eq!(r.recovered_sha256.as_deref(), Some(corrupt_sha.as_str()));
+    assert_eq!(r.recovered_size, Some(corrupt.len() as u64));
     let recovered_path = PathBuf::from(r.recovered_path.clone().unwrap());
-    assert_eq!(fs::read(&recovered_path).unwrap(), fx.bytes);
-    assert!(!bad_path.exists(), "successful retry cleans the old .bad evidence");
-    assert!(recovered_path.with_extension("json").is_file());
+    assert_eq!(fs::read(&recovered_path).unwrap(), corrupt, "raw rescue must save the original downloaded bytes");
+    let sidecar_path = recovered_path.with_extension("json");
+    assert!(wait_for(Duration::from_secs(2), || async {
+        fs::read(&sidecar_path).ok().and_then(|b| serde_json::from_slice::<QuarantineReview>(&b).ok()).map(|s| s == r).unwrap_or(false)
+    }).await, "sidecar must describe raw unverified retention and pending cleanup");
+    assert!(bad_path.is_file(), "original .bad evidence must remain after raw save");
+    assert_eq!(fs::read(&bad_path).unwrap(), corrupt);
+    let view = agent_view(&h, task_id).await;
+    assert!(!view.segments[0].acked, "raw save must not ACK/delete Agent source before cleanup confirmation");
+    assert_eq!(view.segments[0].quarantine.as_ref().unwrap().state, "pending_review");
+    assert!(agent_source_path(&h, task_id, 1).is_file());
+    assert!(journal_has_stage(&manager, task_id, "manual_recovery_saved"));
+    assert!(!journal_has_stage(&manager, task_id, "manual_recovery_failed"));
+    assert!(manager.start_manual_quarantine_pull(host_id, task_id, 1).await.unwrap_err().contains("已经处理完成"));
+
+    // Not yet due: maintenance must not silently clean before confirmation/deadline.
+    manager.maintain_quarantine_reviews().await;
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert!(agent_source_path(&h, task_id, 1).is_file());
+    assert!(bad_path.is_file());
+
+    let msg = manager.confirm_quarantine_cleanup(host_id, task_id, 1).await.unwrap();
+    assert!(msg.contains("确认清理"));
+    assert!(wait_for(Duration::from_secs(8), || async {
+        get_review(&manager, &key).await.map(|r| r.status == "recovered" && !r.cleanup_awaiting_confirm && !r.source_cleanup_pending).unwrap_or(false) && !bad_path.exists()
+    }).await, "confirmed cleanup must ACK Agent and finish");
+    let r = get_review(&manager, &key).await.unwrap();
+    assert!(r.cleanup_confirmed_at.is_some());
+    assert!(!bad_path.exists(), "confirmed cleanup removes .bad evidence after ACK succeeds");
+    assert!(recovered_path.is_file(), "saved raw .ts must never be deleted by cleanup");
+    assert_eq!(fs::read(&recovered_path).unwrap(), corrupt);
     let view = agent_view(&h, task_id).await;
     assert!(view.segments[0].acked);
     assert!(!agent_source_path(&h, task_id, 1).exists());
     assert_eq!(view.segments[0].quarantine.as_ref().unwrap().resolution.as_deref(), Some("manual_recovery_acked"));
-    assert!(wait_for(Duration::from_secs(2), || async { journal_has_stage(&manager, task_id, "manual_recovery_saved") }).await);
+    assert!(wait_for(Duration::from_secs(2), || async {
+        fs::read(&sidecar_path).ok().and_then(|b| serde_json::from_slice::<QuarantineReview>(&b).ok()).map(|s| s == r).unwrap_or(false)
+    }).await, "sidecar must be refreshed after confirmed cleanup");
+    assert!(journal_has_stage(&manager, task_id, "manual_raw_cleanup_confirmed"));
+
+    h.handle.abort();
+    let _ = fs::remove_dir_all(&base);
+}
+
+// ===========================================================================
+// 6b. Evidence mismatch is blocked by default, original evidence is preserved,
+//     and an explicit override can save the current download as forced raw.
+// ===========================================================================
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn manual_raw_mismatch_blocks_by_default_and_explicit_override_saves_current_download() {
+    if !ffmpeg_ok() { eprintln!("SKIP: ffmpeg unavailable"); return; }
+    let base = std::env::temp_dir().join(format!("lr-q-manual-mismatch-{}", uuid::Uuid::new_v4().simple()));
+    let fx = tiny_ts(&base, "good").await;
+    let current = b"current-agent-source-different-from-old-evidence".to_vec();
+    let old_evidence = b"old-isolated-evidence-bytes".to_vec();
+    let state = controller(&base).await;
+    let manager = state.remote.clone();
+    let token = "quarantine-test-token-0123456789";
+    let host_id = "test-host-1";
+    let task_id = "task-manual-mismatch";
+    let now = now_ts();
+    let h = start_agent(&base, token, 7, vec![ended_task(task_id, now, vec![ts_meta(1, &fx, now)])], &[(task_id, 1, &current)]).await;
+    attach_host(&manager, host_id, token, h.port).await;
+    let sid = "sess-manual-mismatch";
+    let seg = fx_segment(1, task_id, 1, host_id, &fx, SegmentSyncState::MergeFailed);
+    manager.sessions.write().await.push(session_fixture(sid, task_id, host_id, &base, now - 100, vec![seg]));
+    let evidence_src = base.join("auto-evidence.bad");
+    fs::write(&evidence_src, &old_evidence).unwrap();
+    manager.register_quarantine(sid, 1, "integrity_failed", "three integrity failures", Some(&evidence_src)).await;
+    let key = review_key(host_id, task_id, 1);
+    assert!(wait_for(Duration::from_secs(5), || async { get_review(&manager, &key).await.map(|r| r.notify_state == "confirmed").unwrap_or(false) }).await);
+    let bad_path = PathBuf::from(get_review(&manager, &key).await.unwrap().local_bad_path.unwrap());
+    let old_sha = crate::remote::merge::sha256_file(&bad_path).await.unwrap();
+    let current_sha = {
+        let p = base.join("current-sha.bin"); fs::write(&p, &current).unwrap();
+        crate::remote::merge::sha256_file(&p).await.unwrap()
+    };
+
+    manager.start_manual_quarantine_pull(host_id, task_id, 1).await.unwrap();
+    assert!(wait_for(Duration::from_secs(10), || async {
+        get_review(&manager, &key).await.map(|r| r.status == "pending" && r.raw_download_matches_evidence == Some(false) && r.raw_download_path.is_some()).unwrap_or(false)
+    }).await, "mismatching evidence must return to pending with a retained candidate download");
+    let r = get_review(&manager, &key).await.unwrap();
+    assert!(r.last_error.as_deref().unwrap_or("").contains("SHA-256 不一致"), "last_error: {:?}", r.last_error);
+    assert_eq!(r.recovered_path, None);
+    assert_eq!(r.resolved_at, None);
+    assert!(!r.cleanup_awaiting_confirm);
+    assert!(!r.source_cleanup_pending);
+    assert_eq!(r.raw_download_sha256.as_deref(), Some(current_sha.as_str()));
+    assert_eq!(r.raw_download_size, Some(current.len() as u64));
+    let raw_path = PathBuf::from(r.raw_download_path.clone().unwrap());
+    assert!(raw_path.is_file());
+    assert_eq!(fs::read(&raw_path).unwrap(), current);
+    assert_eq!(fs::read(&bad_path).unwrap(), old_evidence, "default mismatch must never overwrite original evidence");
+    assert_eq!(r.evidence_sha256.as_deref(), Some(old_sha.as_str()));
+    assert_eq!(r.local_bad_path.as_deref(), Some(bad_path.to_string_lossy().as_ref()));
+    assert!(!journal_has_stage(&manager, task_id, "manual_recovery_saved"));
+    let view = agent_view(&h, task_id).await;
+    assert!(!view.segments[0].acked);
+    assert!(agent_source_path(&h, task_id, 1).is_file());
+
+    let msg = manager.force_save_manual_raw(host_id, task_id, 1).await.unwrap();
+    assert!(msg.contains("强制") || msg.contains("原始"));
+    let r = get_review(&manager, &key).await.unwrap();
+    assert_eq!(r.status, "recovered");
+    assert_eq!(r.recovery_mode.as_deref(), Some("manual_raw_forced"));
+    assert!(r.raw_unverified);
+    assert_eq!(r.evidence_matches, Some(false));
+    assert!(r.cleanup_awaiting_confirm);
+    assert!(!r.source_cleanup_pending);
+    assert_eq!(r.recovered_sha256.as_deref(), Some(current_sha.as_str()));
+    let recovered_path = PathBuf::from(r.recovered_path.clone().unwrap());
+    assert_eq!(fs::read(&recovered_path).unwrap(), current, "forced save stores the current download, not old evidence");
+    assert!(!raw_path.exists(), "candidate work file moves to final raw target");
+    assert!(bad_path.is_file(), "old evidence remains after forced save until cleanup");
+    assert_eq!(fs::read(&bad_path).unwrap(), old_evidence);
+    let sidecar: QuarantineReview = serde_json::from_slice(&fs::read(recovered_path.with_extension("json")).unwrap()).unwrap();
+    assert_eq!(sidecar, r);
+    let view = agent_view(&h, task_id).await;
+    assert!(!view.segments[0].acked);
+    assert!(agent_source_path(&h, task_id, 1).is_file());
+
+    manager.confirm_quarantine_cleanup(host_id, task_id, 1).await.unwrap();
+    assert!(wait_for(Duration::from_secs(8), || async {
+        get_review(&manager, &key).await.map(|r| r.status == "recovered" && !r.cleanup_awaiting_confirm && !r.source_cleanup_pending).unwrap_or(false) && !bad_path.exists()
+    }).await);
+    assert!(!bad_path.exists());
+    assert!(recovered_path.is_file());
+    assert!(!agent_source_path(&h, task_id, 1).exists());
+
+    h.handle.abort();
+    let _ = fs::remove_dir_all(&base);
+}
+
+// ===========================================================================
+// 6c. No .bad evidence: raw save is allowed with explicit unverified marker;
+//     if the user never confirms cleanup, the original deadline triggers auto cleanup.
+// ===========================================================================
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn manual_raw_without_evidence_is_marked_and_falls_back_to_auto_cleanup_at_deadline() {
+    let base = std::env::temp_dir().join(format!("lr-q-manual-noevidence-{}", uuid::Uuid::new_v4().simple()));
+    let source = b"raw-bytes-without-evidence".to_vec();
+    let state = controller(&base).await;
+    let manager = state.remote.clone();
+    let token = "quarantine-test-token-0123456789";
+    let host_id = "test-host-1";
+    let task_id = "task-manual-noevidence";
+    let now = now_ts();
+    let h = start_agent(&base, token, 7, vec![ended_task(task_id, now, vec![dummy_meta(1, &source, now)])], &[(task_id, 1, &source)]).await;
+    attach_host(&manager, host_id, token, h.port).await;
+    let sid = "sess-manual-noevidence";
+    let seg = dummy_segment(1, task_id, 1, host_id, &source, SegmentSyncState::MergeFailed);
+    manager.sessions.write().await.push(session_fixture(sid, task_id, host_id, &base, now - 100, vec![seg]));
+    manager.register_quarantine(sid, 1, "transfer_failed", "no progress", None).await;
+    let key = review_key(host_id, task_id, 1);
+    assert!(wait_for(Duration::from_secs(5), || async { get_review(&manager, &key).await.map(|r| r.notify_state == "confirmed").unwrap_or(false) }).await);
+    let before = get_review(&manager, &key).await.unwrap();
+    assert_eq!(before.local_bad_path, None);
+    assert_eq!(before.evidence_sha256, None);
+
+    manager.start_manual_quarantine_pull(host_id, task_id, 1).await.unwrap();
+    assert!(wait_for(Duration::from_secs(10), || async {
+        get_review(&manager, &key).await.map(|r| r.status == "recovered" && r.cleanup_awaiting_confirm).unwrap_or(false)
+    }).await);
+    let r = get_review(&manager, &key).await.unwrap();
+    assert_eq!(r.recovery_mode.as_deref(), Some("manual_raw_no_evidence"));
+    assert!(r.raw_unverified);
+    assert_eq!(r.evidence_matches, None);
+    assert_eq!(r.evidence_sha256, None);
+    assert!(r.recovered_sha256.is_some());
+    assert_eq!(r.recovered_size, Some(source.len() as u64));
+    let recovered_path = PathBuf::from(r.recovered_path.clone().unwrap());
+    assert_eq!(fs::read(&recovered_path).unwrap(), source);
+    assert!(!r.source_cleanup_pending);
+    assert!(agent_source_path(&h, task_id, 1).is_file(), "source must be kept until confirmation/deadline");
+    let view = agent_view(&h, task_id).await;
+    assert!(!view.segments[0].acked);
+
+    // Simulate the original quarantine retention deadline passing without user confirmation.
+    {
+        let mut all = manager.quarantine_reviews.write().await;
+        let item = all.iter_mut().find(|x| x.key == key).unwrap();
+        item.deadline = now_ts() - 1;
+        let snap = all.clone(); drop(all);
+        manager.store.save_quarantine_reviews(&snap).unwrap();
+    }
+    manager.maintain_quarantine_reviews().await;
+    assert!(wait_for(Duration::from_secs(8), || async {
+        get_review(&manager, &key).await.map(|r| r.status == "recovered" && !r.cleanup_awaiting_confirm && !r.source_cleanup_pending).unwrap_or(false)
+    }).await, "deadline fallback must clean source and evidence when user never confirms");
+    let r = get_review(&manager, &key).await.unwrap();
+    assert!(r.cleanup_confirmed_at.is_some());
+    assert!(recovered_path.is_file(), "saved raw file must remain after automatic cleanup");
+    let view = agent_view(&h, task_id).await;
+    assert!(view.segments[0].acked);
+    assert!(!agent_source_path(&h, task_id, 1).exists());
+    assert!(journal_has_stage(&manager, task_id, "manual_raw_cleanup_auto_due"));
 
     h.handle.abort();
     let _ = fs::remove_dir_all(&base);
@@ -1685,7 +1948,7 @@ async fn stale_recovering_is_reset_or_expired_by_maintenance_and_can_retry_with_
     let seg2 = dummy_segment(1, task_overdue, 1, host_id, &overdue_src, SegmentSyncState::MergeFailed);
     manager.sessions.write().await.push(session_fixture(sid2, task_overdue, host_id, &base, now - 100, vec![seg2]));
     let ev1 = base.join("evidence-resume.bad");
-    fs::write(&ev1, b"bad-resume").unwrap();
+    fs::write(&ev1, &fx.bytes).unwrap();
     let ev2 = base.join("evidence-overdue.bad");
     fs::write(&ev2, b"bad-overdue").unwrap();
     manager.register_quarantine(sid1, 1, "integrity_failed", "resume me", Some(&ev1)).await;

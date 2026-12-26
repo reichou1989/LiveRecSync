@@ -2,6 +2,10 @@ use super::*;
 
 const MAX_INTEGRITY_FAILURES: u32 = 3;
 const MAX_NO_PROGRESS_FAILURES: u32 = 5;
+/// While a host is upgrading/restarting or judged unavailable, transfer errors are
+/// temporary transport conditions, not evidence that a segment is missing. Keep the
+/// partial file and re-check shortly without consuming the no-progress failure budget.
+const HOST_UNAVAILABLE_RETRY_SECS: i64 = 5;
 
 fn transient_retry_delay_secs(streak: u32) -> i64 {
     match streak {
@@ -26,6 +30,23 @@ fn sha256_prefix(sha: &str) -> String {
 }
 
 impl RemoteManager {
+    async fn host_temporarily_unavailable(&self, host_id: &str) -> bool {
+        let upgrading = self
+            .upgrades
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(host_id)
+            .map(|u| matches!(u.state.as_str(), "building" | "uploading" | "applying" | "verifying"))
+            .unwrap_or(false);
+        if upgrading || self.is_config_updating(host_id) {
+            return true;
+        }
+        let rt = self.runtime.read().await;
+        rt.get(host_id)
+            .map(|r| r.tracker.offline_marked_at.is_some())
+            .unwrap_or(false)
+    }
+
 
     /// Pull/verify/ACK pipeline. Completely independent from local MP4 merging.
     pub(crate) async fn process_pull_session(&self, session_id: &str) {
@@ -338,13 +359,25 @@ impl RemoteManager {
         let new_len = tokio::fs::metadata(part).await.map(|m| m.len()).unwrap_or(0);
         let progressed = new_len > existing_len;
         let now = now_ts();
+        let host_unavailable = self.host_temporarily_unavailable(&seg.host_id).await;
         let mut diagnosed: Option<(u32, bool, u32, i64, bool)> = None;
+        let mut waiting_host: Option<(u32, i64)> = None;
         self.mutate_session(session_id, |s| {
             let Some(x) = s.segments.get_mut(&seg.global_seq) else { return };
             if x.state != SegmentSyncState::Pending {
                 return;
             }
             let attempts = x.attempts;
+            if host_unavailable {
+                // Do not charge a no-progress failure while the Agent is being upgraded
+                // or the host is temporarily unreachable. The .part file is retained by
+                // the caller and the next attempt resumes with Range from its length.
+                if progressed { x.no_progress_failures = 0; }
+                x.next_retry_at = Some(now + HOST_UNAVAILABLE_RETRY_SECS);
+                x.last_error = Some(format!("远程主机正在升级或暂时离线，已保留 {} 字节，恢复后自动续传：{error}", new_len));
+                waiting_host = Some((attempts, HOST_UNAVAILABLE_RETRY_SECS));
+                return;
+            }
             if progressed {
                 x.no_progress_failures = 0;
                 x.next_retry_at = Some(now + 3);
@@ -366,6 +399,12 @@ impl RemoteManager {
                 diagnosed = Some((streak, false, attempts, retry_after_sec, false));
             }
         }).await;
+        if let Some((attempts, retry_after_sec)) = waiting_host {
+            self.append_controller_event(&seg.task_id, "warn", "pull_retry",
+                &format!("分段 #{} 拉回暂时中断：远程主机正在升级或离线，已保留 {} 字节，{} 秒后检查续传：{error}", seg.agent_seq, new_len, retry_after_sec),
+                Some(serde_json::json!({"host_id":seg.host_id,"segment":seg.agent_seq,"global_seq":seg.global_seq,"bytes":seg.size_bytes,"received_bytes":new_len,"attempt":attempts,"reason":"host_upgrading_or_offline","progressed":progressed,"retry_after_sec":retry_after_sec}))).await;
+            return Err(format!("等待远程主机恢复后继续：{error}"));
+        }
         if let Some((streak, skipped, attempts, retry_after_sec, progressed_retry)) = diagnosed {
             if skipped {
                 self.store.append_event(&format!(
@@ -669,8 +708,9 @@ impl RemoteManager {
                 }
                 Err(e) => {
                     // A stale/incompatible partial file must not poison every retry.
-                    if e.status == Some(416) {
+                    if e.status == Some(416) || e.code == "bad_range" {
                         let _ = tokio::fs::remove_file(&part).await;
+                        part_len = 0;
                     }
                     return self.note_transfer_failure(session_id, seg, &part, part_len, &format!("下载失败：{e}")).await;
                 }

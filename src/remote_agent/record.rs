@@ -143,24 +143,47 @@ impl AgentState {
             .unwrap_or_default();
         let mut tasks = BTreeMap::new();
         let mut adopt: Vec<(String, u32, u64)> = Vec::new();
+        // Persisted live tasks that are actually adopted keep recording. Their stop
+        // flags must NOT be pre-armed: otherwise the adoption loop immediately sends
+        // SIGINT to the surviving FFmpeg and turns a hot upgrade into an interruption.
+        let mut adopted_flags: BTreeMap<String, (bool, Option<String>)> = BTreeMap::new();
         for mut view in persisted.tasks {
+            let task_dir = paths.recordings.join(&view.id);
             if matches!(view.status.as_str(), "starting" | "recording" | "stopping") {
+                let was_stopping = view.status == "stopping";
+                let prior_stop_reason = view.stop_reason.clone();
                 let alive = match (view.ffmpeg_pid, view.ffmpeg_start_ticks) {
-                    (Some(pid), Some(ticks)) => pid_alive(pid, ticks),
+                    (Some(pid), Some(ticks)) => pid_alive(pid, ticks) && process_is_task_ffmpeg(pid, &task_dir),
                     _ => false,
                 };
                 let found = if alive {
                     Some((view.ffmpeg_pid.unwrap(), view.ffmpeg_start_ticks.unwrap()))
                 } else {
                     // Bootstrap adoption from older Agents whose task metadata had no PID fields.
-                    find_running_ffmpeg(&paths.recordings.join(&view.id))
+                    find_running_ffmpeg(&task_dir)
                 };
                 if let Some((pid, ticks)) = found {
                     // Hot-upgrade handoff: the FFmpeg process survived the Agent restart.
-                    view.status = "recording".into();
+                    view.status = if was_stopping { "stopping".into() } else { "recording".into() };
                     view.updated_at = Utc::now().timestamp();
                     view.ffmpeg_pid = Some(pid);
                     view.ffmpeg_start_ticks = Some(ticks);
+                    if !was_stopping {
+                        view.stop_reason = None;
+                        view.last_error = None;
+                        view.ended_at = None;
+                    }
+                    // Only a task that was already stopping before the restart keeps a
+                    // stop request. Normal recording tasks resume with no stop reason.
+                    adopted_flags.insert(
+                        view.id.clone(),
+                        if was_stopping {
+                            (true, prior_stop_reason.or_else(|| Some("stopped".into())))
+                        } else {
+                            (false, None)
+                        },
+                    );
+                    tracing::info!(target: "liverecsync::remote_agent::record", task_id = %view.id, pid, ticks, was_stopping, "热升级接管原 FFmpeg 录制任务");
                     adopt.push((view.id.clone(), pid, ticks));
                 } else {
                     view.status = "ended".into();
@@ -169,15 +192,20 @@ impl AgentState {
                     view.last_error = Some("Agent 重启时任务中断，已有分段保留待拉取".into());
                     view.ffmpeg_pid = None;
                     view.ffmpeg_start_ticks = None;
+                    tracing::warn!(target: "liverecsync::remote_agent::record", task_id = %view.id, "重启后未找到原 FFmpeg，任务标记为 agent_restart 结束");
                 }
             }
             view.updated_at = Utc::now().timestamp();
+            let (stop_requested, stop_reason) = adopted_flags
+                .get(&view.id)
+                .cloned()
+                .unwrap_or_else(|| (true, Some("agent_restart".into())));
             tasks.insert(
                 view.id.clone(),
                 LiveTask {
                     view,
-                    stop_requested: Arc::new(AtomicBool::new(true)),
-                    stop_reason: Arc::new(StdMutex::new(Some("agent_restart".into()))),
+                    stop_requested: Arc::new(AtomicBool::new(stop_requested)),
+                    stop_reason: Arc::new(StdMutex::new(stop_reason)),
                 },
             );
         }
@@ -581,17 +609,35 @@ impl AgentState {
                     .map(|t| t.view.segments.iter().map(|s| s.seq).collect())
                     .unwrap_or_default()
             };
-            for (seq, path) in list_segment_files(&dir) {
-                if known.contains(&seq) {
+            let live = {
+                let tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
+                tasks
+                    .get(&id)
+                    .map(|t| matches!(t.view.status.as_str(), "starting" | "recording" | "stopping"))
+                    .unwrap_or(false)
+            };
+            let files = list_segment_files(&dir);
+            let max_seq = files.iter().map(|(s, _)| *s).max().unwrap_or(0);
+            for (seq, path) in &files {
+                if known.contains(seq) {
                     continue;
                 }
-                if let Ok(meta) = probe_segment(&cfg, &self.paths, &path, seq).await {
+                // A live/adopted task is still writing its highest-numbered file. Never
+                // register that active segment during startup recovery; it is finalized
+                // only after FFmpeg opens the next segment or exits.
+                if live && *seq >= max_seq {
+                    continue;
+                }
+                if let Ok(meta) = probe_segment(&cfg, &self.paths, path, *seq).await {
                     let mut tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
                     if let Some(task) = tasks.get_mut(&id) {
                         task.view.segments.push(meta);
                         task.view.segments.sort_by_key(|s| s.seq);
                     }
                 }
+            }
+            if live && max_seq > 0 && !known.contains(&max_seq) {
+                tracing::info!(target: "liverecsync::remote_agent::record", task_id = %id, active_seq = max_seq, "启动恢复跳过仍在写入的活跃分段，等待封口后登记");
             }
         }
     }
@@ -1257,14 +1303,47 @@ fn pid_alive(pid: u32, expected_start: u64) -> bool {
     proc_start_ticks(pid).map(|t| t == expected_start).unwrap_or(false)
 }
 
+/// Parse a Linux /proc/<pid>/cmdline image into argv strings.
+fn cmdline_args(raw: &[u8]) -> Vec<String> {
+    raw.split(|b| *b == 0)
+        .filter(|part| !part.is_empty())
+        .map(|part| String::from_utf8_lossy(part).to_string())
+        .collect()
+}
+
+/// True only for the real FFmpeg process recording this task. The per-task log
+/// keeper is itself an Agent process whose argv contains `-- <ffmpeg> ... seg_%06d.ts`;
+/// matching on the executable name (argv[0]) avoids adopting the keeper by mistake.
+fn is_task_ffmpeg_args(args: &[String], task_dir: &Path) -> bool {
+    let Some(argv0) = args.first() else { return false };
+    let name = Path::new(argv0)
+        .file_name()
+        .map(|s| s.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    if !name.starts_with("ffmpeg") || name.contains("liverecsync-agent") {
+        return false;
+    }
+    let needle = task_dir.to_string_lossy();
+    args.iter().skip(1).any(|a| a.contains(needle.as_ref()))
+        && args.iter().skip(1).any(|a| a.contains("seg_%06d.ts"))
+}
+
+fn process_is_task_ffmpeg(pid: u32, task_dir: &Path) -> bool {
+    let Ok(raw) = fs::read(format!("/proc/{pid}/cmdline")) else { return false };
+    if raw.is_empty() { return false; }
+    is_task_ffmpeg_args(&cmdline_args(&raw), task_dir)
+}
+
 fn find_running_ffmpeg(task_dir: &Path) -> Option<(u32, u64)> {
     let needle = task_dir.to_string_lossy().to_string();
     for entry in fs::read_dir("/proc").ok()?.flatten() {
         let Some(pid) = entry.file_name().to_string_lossy().parse::<u32>().ok() else { continue };
         let Ok(raw) = fs::read(format!("/proc/{pid}/cmdline")) else { continue };
         if raw.is_empty() { continue; }
-        let cmd = String::from_utf8_lossy(&raw).replace('\0', " ");
-        if cmd.contains(&needle) && cmd.contains("seg_%06d.ts") && cmd.contains("ffmpeg") {
+        let args = cmdline_args(&raw);
+        if is_task_ffmpeg_args(&args, task_dir) {
+            let cmd = args.join(" ");
+            if !cmd.contains(&needle) { continue; }
             if let Some(ticks) = proc_start_ticks(pid) {
                 return Some((pid, ticks));
             }
@@ -1326,6 +1405,10 @@ async fn adopt_ffmpeg_task(state: Arc<AgentState>, task_id: String, pid: u32, st
         }
         tokio::time::sleep(Duration::from_millis(350)).await;
     }
+    // The adopted FFmpeg is gone now, so its final (previously active) segment is
+    // closed. Give the kernel/FFmpeg a brief moment to finish flushing, then probe
+    // every remaining segment exactly once using the final on-disk bytes.
+    tokio::time::sleep(Duration::from_millis(250)).await;
     for (seq, path) in list_segment_files(&task_dir) {
         if known.insert(seq) {
             if let Ok(meta) = probe_segment(&cfg, &state.paths, &path, seq).await {
@@ -1752,20 +1835,34 @@ async fn probe_segment(
                 } else if !fp.is_usable() {
                     last_err = "分段不包含可识别的音视频流".into();
                 } else {
-                    let size_bytes = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+                    // Hash only a stable, closed file. Capture size/mtime before and
+                    // after hashing: if the writer changed the file meanwhile, discard
+                    // this observation and retry later instead of recording a torn
+                    // mid-write size together with a hash of other bytes.
+                    let before = fs::metadata(path).ok();
                     let sha256 = sha256_file(path).await?;
-                    return Ok(SegmentMeta {
-                        seq,
-                        size_bytes,
-                        sha256,
-                        duration_sec: duration,
-                        fingerprint: fp,
-                        created_at: Utc::now().timestamp(),
-                        acked: false,
-                        destroyed: false,
-                        destroy_reason: None,
-                        quarantine: None,
-                    });
+                    let after = fs::metadata(path).ok();
+                    let stable = match (before.as_ref(), after.as_ref()) {
+                        (Some(b), Some(a)) => b.len() > 0 && b.len() == a.len() && b.modified().ok() == a.modified().ok(),
+                        _ => false,
+                    };
+                    if !stable {
+                        last_err = "分段仍在写入（文件大小或修改时间发生变化）".into();
+                    } else {
+                        let size_bytes = after.map(|m| m.len()).unwrap_or(0);
+                        return Ok(SegmentMeta {
+                            seq,
+                            size_bytes,
+                            sha256,
+                            duration_sec: duration,
+                            fingerprint: fp,
+                            created_at: Utc::now().timestamp(),
+                            acked: false,
+                            destroyed: false,
+                            destroy_reason: None,
+                            quarantine: None,
+                        });
+                    }
                 }
             }
             Ok(out) => {
@@ -1794,6 +1891,163 @@ async fn sha256_file(path: &Path) -> Result<String, String> {
         hasher.update(&buf[..n]);
     }
     Ok(hex::encode(hasher.finalize()))
+}
+
+#[cfg(test)]
+#[cfg(all(test, unix))]
+mod takeover_tests {
+    use super::*;
+    use crate::remote::protocol::AgentHysteriaConfig as ProtoHysteria;
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    const PROBE_JSON: &str = r#"{"format":{"duration":"2.0"},"streams":[{"codec_type":"video","codec_name":"h264","profile":"High","width":1920,"height":1080,"pix_fmt":"yuv420p"},{"codec_type":"audio","codec_name":"aac","profile":"LC","sample_rate":"44100","channels":2}]}"#;
+
+    fn test_root(tag: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("lr-agent-{tag}-{}", Utc::now().timestamp_nanos_opt().unwrap_or_default()))
+    }
+
+    fn write_config_and_tools(paths: &AgentPaths) -> AgentFileConfig {
+        for d in [&paths.config, &paths.certs, &paths.data, &paths.recordings, &paths.logs, &paths.bin] {
+            fs::create_dir_all(d).unwrap();
+        }
+        let ffmpeg = paths.bin.join("ffmpeg");
+        let ffprobe = paths.bin.join("ffprobe");
+        symlink("/bin/sh", &ffmpeg).unwrap();
+        fs::write(&ffprobe, format!("#!/bin/sh\ncat <<'JSON'\n{}\nJSON\n", PROBE_JSON)).unwrap();
+        fs::set_permissions(&ffprobe, fs::Permissions::from_mode(0o755)).unwrap();
+        let cfg = AgentFileConfig {
+            root_dir: paths.root.display().to_string(), bind_addr: "127.0.0.1:0".into(), agent_token: "t".into(),
+            hysteria: ProtoHysteria { listen_port: 24443, hop_start: 30000, hop_end: 30100, hop_interval_secs: 30, brutal_mbps: 50, salamander_password: "s".into(), hysteria_auth: "h".into() },
+            min_free_bytes: 0, reserve_bytes: 0, max_recordings: 4, config_revision: 1, unacked_ttl_days: 1,
+            ffmpeg_path: Some(ffmpeg.display().to_string()), ffprobe_path: Some(ffprobe.display().to_string()),
+            skip_firewall: true, hysteria_service: String::new(), agent_service: String::new(),
+        };
+        fs::write(paths.agent_config_file(), serde_json::to_vec(&cfg).unwrap()).unwrap();
+        cfg
+    }
+
+    fn recording_task(id: &str, pid: Option<u32>, ticks: Option<u64>) -> AgentTaskView {
+        let now = Utc::now().timestamp();
+        AgentTaskView {
+            id: id.into(), status: "recording".into(), stop_reason: None, last_error: None,
+            segment_secs: 2, started_at: now - 10, ended_at: None, updated_at: now, segments: vec![],
+            expired_at: None, expiry_reason: None, expired_segments: 0, expired_bytes: 0,
+            ffmpeg_pid: pid, ffmpeg_start_ticks: ticks,
+            room_id: String::new(), platform: String::new(), room_key: String::new(), anchor_name: String::new(), display_name: String::new(),
+        }
+    }
+
+    async fn wait_until(timeout: Duration, mut check: impl FnMut() -> bool) -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if check() { return true; }
+            if Instant::now() >= deadline { return false; }
+            tokio::time::sleep(Duration::from_millis(80)).await;
+        }
+    }
+
+    fn spawn_fake(path: &Path, script: &str, pattern: &str) -> tokio::process::Child {
+        Command::new(path)
+            .args(["-c", script, "fake-ffmpeg", pattern])
+            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+            .spawn().unwrap()
+    }
+
+    #[tokio::test]
+    async fn adopted_recording_keeps_running_and_registers_only_closed_segments() {
+        let root = test_root("adopt");
+        let paths = AgentPaths::from_root(&root);
+        let _cfg = write_config_and_tools(&paths);
+        let id = "adopt-task";
+        let task_dir = paths.recordings.join(id);
+        fs::create_dir_all(&task_dir).unwrap();
+        fs::write(task_dir.join("seg_000001.ts"), b"CLOSED-ONE").unwrap();
+        fs::write(task_dir.join("seg_000002.ts"), b"CCCC").unwrap();
+        let pattern = task_dir.join("seg_%06d.ts");
+        let script = r#"DIR=$(dirname "$1"); sleep 0.8; printf 'MORE' >> "$DIR/seg_000002.ts"; sleep 0.8; printf 'DD' > "$DIR/seg_000003.ts"; trap 'exit 0' INT; while :; do sleep 0.1; done"#;
+        let mut child = spawn_fake(&paths.bin.join("ffmpeg"), script, &pattern.display().to_string());
+        let pid = child.id().unwrap();
+        let ticks = wait_until(Duration::from_secs(2), || proc_start_ticks(pid).is_some()).await;
+        assert!(ticks, "fake ffmpeg process must expose /proc start ticks");
+        let ticks = proc_start_ticks(pid).unwrap();
+        fs::write(paths.tasks_file(), serde_json::to_vec(&PersistedTasks { tasks: vec![recording_task(id, Some(pid), Some(ticks))] }).unwrap()).unwrap();
+
+        let state = AgentState::init(paths.clone()).await.unwrap();
+        let view = state.get_task(id).unwrap();
+        assert_eq!(view.status, "recording", "adopted task must keep recording");
+        assert!(view.stop_reason.is_none(), "adopted task must not carry agent_restart stop reason");
+        assert_eq!(view.segments.iter().map(|s| s.seq).collect::<Vec<_>>(), vec![1], "closed #1 may be recovered, active #2 must be skipped");
+        {
+            let tasks = state.tasks.lock().unwrap();
+            let task = tasks.get(id).unwrap();
+            assert!(!task.stop_requested.load(Ordering::SeqCst), "adoption must not pre-arm stop_requested");
+            assert!(task.stop_reason.lock().unwrap().is_none());
+        }
+        assert!(wait_until(Duration::from_secs(6), || {
+            state.get_task(id).ok().and_then(|v| v.segments.into_iter().find(|s| s.seq == 2)).map(|s| s.size_bytes == 8).unwrap_or(false)
+        }).await, "closed #2 must be registered once with its final size after #3 appears");
+        let view = state.get_task(id).unwrap();
+        assert_eq!(view.status, "recording");
+        assert!(view.segments.iter().all(|s| s.seq != 3), "active #3 must not be registered while FFmpeg is still writing");
+
+        // A real stop request must still be honored after adoption.
+        {
+            let tasks = state.tasks.lock().unwrap();
+            let task = tasks.get(id).unwrap();
+            task.stop_requested.store(true, Ordering::SeqCst);
+            *task.stop_reason.lock().unwrap() = Some("user_stop".into());
+        }
+        assert!(wait_until(Duration::from_secs(5), || {
+            state.get_task(id).ok().map(|v| v.status == "ended" && v.stop_reason.as_deref() == Some("user_stop") && v.segments.iter().any(|s| s.seq == 3 && s.size_bytes == 2)).unwrap_or(false)
+        }).await, "user stop must terminate adopted task and finalize the last segment with its final bytes");
+        let _ = child.kill().await;
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn fallback_adoption_skips_task_log_keeper_and_finds_real_ffmpeg() {
+        let root = test_root("fallback");
+        let paths = AgentPaths::from_root(&root);
+        let _cfg = write_config_and_tools(&paths);
+        let id = "fallback-task";
+        let task_dir = paths.recordings.join(id);
+        fs::create_dir_all(&task_dir).unwrap();
+        fs::write(task_dir.join("seg_000001.ts"), b"ACTIVE").unwrap();
+        let pattern = task_dir.join("seg_%06d.ts");
+        let helper_path = paths.bin.join("liverecsync-agent");
+        symlink("/bin/sh", &helper_path).unwrap();
+        let helper_script = r#"trap 'exit 0' INT; while :; do sleep 0.1; done"#;
+        let mut helper = Command::new(&helper_path)
+            .args(["-c", helper_script, "helper", "__task-log", "/tmp/ignored.log", "--", &paths.bin.join("ffmpeg").display().to_string(), &pattern.display().to_string()])
+            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+        let real_script = r#"trap 'exit 0' INT; while :; do sleep 0.1; done"#;
+        let mut real = spawn_fake(&paths.bin.join("ffmpeg"), real_script, &pattern.display().to_string());
+        let real_pid = real.id().unwrap();
+        assert!(wait_until(Duration::from_secs(2), || proc_start_ticks(real_pid).is_some()).await);
+        fs::write(paths.tasks_file(), serde_json::to_vec(&PersistedTasks { tasks: vec![recording_task(id, None, None)] }).unwrap()).unwrap();
+
+        let state = AgentState::init(paths.clone()).await.unwrap();
+        let view = state.get_task(id).unwrap();
+        assert_eq!(view.status, "recording", "fallback must adopt the real FFmpeg");
+        assert_eq!(view.ffmpeg_pid, Some(real_pid), "must not adopt the __task-log keeper process");
+        {
+            let tasks = state.tasks.lock().unwrap();
+            let task = tasks.get(id).unwrap();
+            assert!(!task.stop_requested.load(Ordering::SeqCst));
+        }
+        let _ = helper.kill().await;
+        let _ = real.kill().await;
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ffmpeg_process_matcher_requires_real_ffmpeg_argv0() {
+        let dir = Path::new("/opt/liverecsync/recordings/task-1");
+        let pattern = "/opt/liverecsync/recordings/task-1/seg_%06d.ts";
+        assert!(is_task_ffmpeg_args(&["/opt/liverecsync/bin/ffmpeg".into(), "-i".into(), "url".into(), pattern.into()], dir));
+        assert!(!is_task_ffmpeg_args(&["/opt/liverecsync/bin/liverecsync-agent".into(), "__task-log".into(), "/tmp/task.log".into(), "--".into(), "/opt/liverecsync/bin/ffmpeg".into(), pattern.into()], dir));
+        assert!(!is_task_ffmpeg_args(&["/opt/liverecsync/bin/ffmpeg".into(), "-i".into(), "url".into(), "/tmp/other/seg_%06d.ts".into()], dir));
+    }
 }
 
 #[cfg(test)]

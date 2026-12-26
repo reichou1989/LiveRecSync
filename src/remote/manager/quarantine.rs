@@ -18,6 +18,33 @@ const NOTIFY_RETRY_SECS: i64 = 5;
 /// Resolved (recovered/destroyed/expired) lightweight history retention.
 const RESOLVED_RETENTION_DAYS: i64 = 30;
 
+async fn file_sha256_size(path: &Path) -> Result<(String, u64), String> {
+    let meta = tokio::fs::metadata(path).await.map_err(|e| format!("读取文件信息失败：{e}"))?;
+    if !meta.is_file() { return Err("不是普通文件".into()); }
+    let sha = crate::remote::merge::sha256_file(path).await?.to_ascii_lowercase();
+    Ok((sha, meta.len()))
+}
+
+async fn move_file_into(src: &Path, dst: &Path) -> Result<(), String> {
+    let _ = tokio::fs::remove_file(dst).await;
+    if tokio::fs::rename(src, dst).await.is_ok() { return Ok(()); }
+    tokio::fs::copy(src, dst).await.map_err(|e| format!("复制文件失败：{e}"))?;
+    let _ = tokio::fs::remove_file(src).await;
+    Ok(())
+}
+
+struct RawRecoveryOutcome {
+    target: PathBuf,
+    mode: String,
+    raw_unverified: bool,
+    awaiting_cleanup: bool,
+    sha256: String,
+    size: u64,
+    evidence_sha256: Option<String>,
+    evidence_size: Option<u64>,
+    evidence_matches: Option<bool>,
+}
+
 /// Removes a key from `RemoteManager::quarantine_inflight` even if the spawned
 /// job panics or is cancelled, so a failed attempt can always be retried later.
 struct QuarantineInflightGuard {
@@ -154,12 +181,21 @@ impl RemoteManager {
                 deadline: now + crate::remote::protocol::QUARANTINE_REVIEW_DAYS * 86_400,
                 status: "pending".into(), manual_attempts: 0, last_manual_attempt_at: None, last_error: None, recovered_path: None,
                 resolved_at: None, source_cleanup_pending: false,
+                ..Default::default()
             };
             all.push(review.clone());
             review
         };
         self.save_reviews().await;
         let bad_path = review.local_bad_path.clone();
+        if let Some(p) = bad_path.as_deref() {
+            if let Ok((sha, size)) = file_sha256_size(Path::new(p)).await {
+                self.update_review(&review.key, |x| {
+                    x.evidence_sha256 = Some(sha);
+                    x.evidence_size = Some(size);
+                }).await;
+            }
+        }
         self.append_controller_event(&seg.task_id, "error", "quarantined",
             &format!("分段 #{} 自动拉回多次失败，已本地隔离并等待用户确认：{reason} {message}", seg.agent_seq),
             Some(serde_json::json!({"host_id":seg.host_id,"segment":seg.agent_seq,"global_seq":global_seq,"reason":reason,"bad_evidence":bad_path}))).await;
@@ -327,6 +363,12 @@ impl RemoteManager {
             r.manual_attempts = r.manual_attempts.saturating_add(1);
             r.last_manual_attempt_at = Some(now);
             r.last_error = None;
+            // A new manual attempt discards any previous "save current download
+            // anyway" candidate; the old .bad evidence is never touched here.
+            r.raw_download_path = None;
+            r.raw_download_sha256 = None;
+            r.raw_download_size = None;
+            r.raw_download_matches_evidence = None;
             let out = r.clone(); drop(all);
             self.save_reviews().await; out
         };
@@ -344,72 +386,161 @@ impl RemoteManager {
         Ok("已开始手动拉回；完成后将校验并保存到录像目录/远程失败文件".into())
     }
 
+    async fn ensure_evidence_fingerprint(&self, key: &str) -> Result<Option<(String, u64)>, String> {
+        let r = self.quarantine_reviews.read().await.iter().find(|r| r.key == key).cloned().ok_or_else(|| "未找到该隔离待确认记录".to_string())?;
+        if let Some(p) = r.local_bad_path.as_deref().filter(|p| !p.is_empty()) {
+            if Path::new(p).is_file() {
+                let (sha, size) = file_sha256_size(Path::new(p)).await?;
+                if r.evidence_sha256.as_deref() != Some(sha.as_str()) || r.evidence_size != Some(size) {
+                    self.update_review(key, |x| { x.evidence_sha256 = Some(sha.clone()); x.evidence_size = Some(size); }).await;
+                }
+                return Ok(Some((sha, size)));
+            }
+        }
+        match (r.evidence_sha256.filter(|s| !s.trim().is_empty()), r.evidence_size) {
+            (Some(sha), Some(size)) => Ok(Some((sha.to_ascii_lowercase(), size))),
+            _ => Ok(None),
+        }
+    }
+
+    async fn recovery_target_path(&self, state: &Arc<AppState>, r: &QuarantineReview) -> Result<PathBuf, String> {
+        let root = state.active_recordings_dir().await;
+        let host_dir = sanitize_component(&r.host_name, 48);
+        let platform_dir = sanitize_component(&r.platform, 32);
+        let anchor_dir = sanitize_component(&r.anchor_name, 48);
+        let date = DateTime::from_timestamp(r.started_at, 0).map(|d| d.with_timezone(&Local).format("%Y-%m-%d").to_string()).unwrap_or_else(|| "未知日期".into());
+        let dir = root.join("远程失败文件").join(host_dir).join(platform_dir).join(anchor_dir).join(date);
+        tokio::fs::create_dir_all(&dir).await.map_err(|e| format!("创建远程失败文件目录失败：{e}"))?;
+        let base = sanitize_component(&format!("{}_缺段{:03}", r.file_prefix, r.agent_seq), 180);
+        let mut target = dir.join(format!("{base}.ts")); let mut n = 2;
+        while target.exists() { target = dir.join(format!("{base}_{n}.ts")); n += 1; }
+        Ok(target)
+    }
+
+    async fn write_recovery_sidecar(&self, r: &QuarantineReview) {
+        if let Some(p) = r.recovered_path.as_deref().filter(|p| !p.is_empty()) {
+            let side = Path::new(p).with_extension("json");
+            if let Ok(raw) = serde_json::to_vec_pretty(r) { let _ = tokio::fs::write(side, raw).await; }
+        }
+    }
+
     async fn run_manual_recovery(self: Arc<Self>, key: String, attempt: u32) {
         let Some(r) = self.quarantine_reviews.read().await.iter().find(|r| r.key == key && r.status == "recovering" && r.manual_attempts == attempt).cloned() else { return };
-        let result: Result<PathBuf, String> = async {
+        let result: Result<RawRecoveryOutcome, String> = async {
             let state = self.state_ref().ok_or_else(|| "App状态不可用".to_string())?;
             let (client, _, _) = self.client_for_host(&r.host_id).await?;
             let work = state.paths.data_dir.join("remote").join("quarantine_work"); let _ = tokio::fs::create_dir_all(&work).await;
-            let safe = key.replace(':', "_"); let part = work.join(format!("{safe}.part"));
-            client.download_segment(&r.task_id, r.agent_seq, &part).await.map_err(|e| format!("下载失败：{e}"))?;
-            if let Err(e) = verify_ts(&state.paths.ffprobe, &part, r.size_bytes, &r.sha256, &r.fingerprint, r.duration_sec).await {
-                // Verification failed: keep the corrupt bytes as local evidence, never as a
-                // recovered recording. The review returns to pending so the user can retry.
-                let dir = self.store.root.join("quarantine_evidence"); let _ = tokio::fs::create_dir_all(&dir).await;
-                let bad = dir.join(format!("{safe}.bad")); let _ = tokio::fs::remove_file(&bad).await;
-                let mut evidence = None;
-                if tokio::fs::rename(&part, &bad).await.is_ok() {
-                    evidence = Some(bad.display().to_string());
-                } else if tokio::fs::copy(&part, &bad).await.is_ok() {
+            let safe = key.replace(':', "_");
+            let part = work.join(format!("{safe}.part"));
+            let raw_pending = work.join(format!("{safe}.raw_pending.ts"));
+            // A fresh attempt replaces any older mismatch candidate; .bad evidence is never touched.
+            let _ = tokio::fs::remove_file(&raw_pending).await;
+
+            // Manual recovery is a raw rescue: Agent's original size/duration/hash are
+            // NOT used as a save gate. Only download completeness and the actual .bad
+            // evidence fingerprint are checked below.
+            let mut dl = client.download_segment(&r.task_id, r.agent_seq, &part).await;
+            if let Err(e) = &dl {
+                if e.status == Some(416) || e.code == "bad_range" {
                     let _ = tokio::fs::remove_file(&part).await;
-                    evidence = Some(bad.display().to_string());
+                    dl = client.download_segment(&r.task_id, r.agent_seq, &part).await;
                 }
-                if let Some(p) = evidence {
-                    let _ = self.transition_review_attempt(&key, attempt, &["recovering"], |x| { x.local_bad_path = Some(p); }).await;
-                }
-                return Err(format!("校验失败（仍可手动重试）：{e}"));
             }
-            let root = state.active_recordings_dir().await;
-            let host_dir = sanitize_component(&r.host_name, 48); let platform_dir = sanitize_component(&r.platform, 32);
-            let anchor_dir = sanitize_component(&r.anchor_name, 48);
-            let date = DateTime::from_timestamp(r.started_at, 0).map(|d| d.with_timezone(&Local).format("%Y-%m-%d").to_string()).unwrap_or_else(|| "未知日期".into());
-            let dir = root.join("远程失败文件").join(host_dir).join(platform_dir).join(anchor_dir).join(date);
-            tokio::fs::create_dir_all(&dir).await.map_err(|e| format!("创建远程失败文件目录失败：{e}"))?;
-            let base = sanitize_component(&format!("{}_缺段{:03}", r.file_prefix, r.agent_seq), 180);
-            let mut target = dir.join(format!("{base}.ts")); let mut n = 2;
-            while target.exists() { target = dir.join(format!("{base}_{n}.ts")); n += 1; }
-            if tokio::fs::rename(&part, &target).await.is_err() {
-                if let Err(e) = tokio::fs::copy(&part, &target).await {
-                    let _ = tokio::fs::remove_file(&target).await;
-                    return Err(format!("保存恢复分段失败：{e}"));
-                }
-                let _ = tokio::fs::remove_file(&part).await;
+            dl.map_err(|e| format!("下载失败：{e}"))?;
+            let (dl_sha, dl_size) = file_sha256_size(&part).await.map_err(|e| format!("计算下载文件指纹失败：{e}"))?;
+            let evidence = self.ensure_evidence_fingerprint(&key).await.map_err(|e| format!("读取隔离证据指纹失败：{e}"))?;
+            let matches = evidence.as_ref().map(|(sha, _)| sha.eq_ignore_ascii_case(&dl_sha));
+
+            if matches == Some(false) {
+                let ev = evidence.clone().unwrap();
+                move_file_into(&part, &raw_pending).await.map_err(|e| format!("保留待确认下载文件失败：{e}"))?;
+                let _ = self.transition_review_attempt(&key, attempt, &["recovering"], |x| {
+                    x.raw_download_path = Some(raw_pending.display().to_string());
+                    x.raw_download_sha256 = Some(dl_sha.clone());
+                    x.raw_download_size = Some(dl_size);
+                    x.raw_download_matches_evidence = Some(false);
+                    x.evidence_sha256 = Some(ev.0.clone());
+                    x.evidence_size = Some(ev.1);
+                }).await;
+                let short = |s: &str| s.chars().take(12).collect::<String>();
+                return Err(format!(
+                    "新下载文件与隔离证据 SHA-256 不一致：新下载 {} 字节（{}…），证据 {} 字节（{}…）；原证据未覆盖，可确认后选择“仍然保存当前下载文件”",
+                    dl_size, short(&dl_sha), ev.1, short(&ev.0)
+                ));
             }
-            let recovered = target.clone();
-            let updated = self.transition_review_attempt(&key, attempt, &["recovering"], |x| {
-                x.status = "recovered".into(); x.recovered_path = Some(recovered.display().to_string());
-                x.resolved_at = Some(now_ts()); x.last_error = None; x.source_cleanup_pending = true;
-            }).await;
-            let Some(up) = updated else {
-                // Stale worker (review expired or a newer manual attempt took over): never
-                // publish a recovery result that does not belong to the current state.
-                let _ = tokio::fs::remove_file(&target).await;
-                let _ = tokio::fs::remove_file(target.with_extension("json")).await;
-                return Err("隔离记录状态已变化，放弃本次恢复结果".into());
+
+            // Strict verification is now informational only: if it passes (and evidence
+            // matches or is absent) keep the legacy validated/auto-cleanup behaviour.
+            // Otherwise save as raw unverified TS awaiting cleanup confirmation.
+            let strict_ok = verify_ts(&state.paths.ffprobe, &part, r.size_bytes, &r.sha256, &r.fingerprint, r.duration_sec).await.is_ok();
+            let validated = strict_ok && matches != Some(false);
+            let (mode, raw_unverified, awaiting_cleanup) = if validated {
+                ("validated".to_string(), false, false)
+            } else if matches == Some(true) {
+                ("manual_raw_evidence_matched".to_string(), true, true)
+            } else {
+                ("manual_raw_no_evidence".to_string(), true, true)
             };
-            let side = target.with_extension("json");
-            if let Ok(raw) = serde_json::to_vec_pretty(&up) { let _ = tokio::fs::write(side, raw).await; }
-            Self::cleanup_bad(&up).await;
-            Ok(target)
+            let target = self.recovery_target_path(&state, &r).await?;
+            move_file_into(&part, &target).await.map_err(|e| format!("保存恢复分段失败：{e}"))?;
+            let (saved_sha, saved_size) = match file_sha256_size(&target).await {
+                Ok(v) => v,
+                Err(e) => { let _ = tokio::fs::remove_file(&target).await; return Err(format!("保存后复核失败：{e}")); }
+            };
+            if saved_sha != dl_sha || saved_size != dl_size {
+                let _ = tokio::fs::remove_file(&target).await;
+                return Err("保存后复核失败：磁盘文件与下载文件指纹不一致".into());
+            }
+            Ok(RawRecoveryOutcome {
+                target, mode, raw_unverified, awaiting_cleanup, sha256: saved_sha, size: saved_size,
+                evidence_sha256: evidence.as_ref().map(|(sha, _)| sha.clone()),
+                evidence_size: evidence.as_ref().map(|(_, size)| *size),
+                evidence_matches: matches,
+            })
         }.await;
         match result {
-            Ok(path) => {
-                self.append_controller_event(&r.task_id, "info", "manual_recovery_saved",
-                    &format!("隔离分段 #{} 手动拉回校验通过，已保存为独立 TS：{}", r.agent_seq, path.display()),
-                    Some(serde_json::json!({"host_id":r.host_id,"segment":r.agent_seq,"saved_path":path.display().to_string()}))).await;
-                // ACK/delete the Agent source in the background; if it fails the review keeps
-                // source_cleanup_pending=true and maintenance retries until the Agent confirms.
-                self.spawn_quarantine_ack_cleanup(&key);
+            Ok(saved) => {
+                let now = now_ts();
+                let updated = self.transition_review_attempt(&key, attempt, &["recovering"], |x| {
+                    x.status = "recovered".into();
+                    x.recovered_path = Some(saved.target.display().to_string());
+                    x.resolved_at = Some(now);
+                    x.last_error = None;
+                    x.recovery_mode = Some(saved.mode.clone());
+                    x.raw_unverified = saved.raw_unverified;
+                    x.recovered_sha256 = Some(saved.sha256.clone());
+                    x.recovered_size = Some(saved.size);
+                    x.evidence_sha256 = saved.evidence_sha256.clone();
+                    x.evidence_size = saved.evidence_size;
+                    x.evidence_matches = saved.evidence_matches;
+                    x.cleanup_awaiting_confirm = saved.awaiting_cleanup;
+                    x.cleanup_confirmed_at = if saved.awaiting_cleanup { None } else { Some(now) };
+                    x.source_cleanup_pending = !saved.awaiting_cleanup;
+                    x.raw_download_path = None;
+                    x.raw_download_sha256 = None;
+                    x.raw_download_size = None;
+                    x.raw_download_matches_evidence = None;
+                }).await;
+                let Some(up) = updated else {
+                    let _ = tokio::fs::remove_file(&saved.target).await;
+                    let _ = tokio::fs::remove_file(saved.target.with_extension("json")).await;
+                    return;
+                };
+                self.write_recovery_sidecar(&up).await;
+                if saved.awaiting_cleanup {
+                    // Keep both the remote source and local .bad evidence until explicit
+                    // confirmation, or until maintenance falls back at the original deadline.
+                    self.append_controller_event(&r.task_id, "info", "manual_recovery_saved",
+                        &format!("隔离分段 #{} 手动原始拉回已保存为独立 TS（{}，未做播放校验）：{}；远端源文件与隔离证据保留，待确认清理", r.agent_seq, saved.mode, saved.target.display()),
+                        Some(serde_json::json!({"host_id":r.host_id,"segment":r.agent_seq,"saved_path":saved.target.display().to_string(),"recovery_mode":saved.mode,"raw_unverified":true,"recovered_size":saved.size,"recovered_sha256":saved.sha256,"evidence_sha256":up.evidence_sha256,"evidence_matches":up.evidence_matches,"cleanup_awaiting_confirm":true}))).await;
+                } else {
+                    // Legacy validated recovery: safe to clean evidence immediately and ACK.
+                    Self::cleanup_bad(&up).await;
+                    self.append_controller_event(&r.task_id, "info", "manual_recovery_saved",
+                        &format!("隔离分段 #{} 手动拉回校验通过，已保存为独立 TS：{}", r.agent_seq, saved.target.display()),
+                        Some(serde_json::json!({"host_id":r.host_id,"segment":r.agent_seq,"saved_path":saved.target.display().to_string(),"recovery_mode":saved.mode,"raw_unverified":false,"recovered_size":saved.size,"recovered_sha256":saved.sha256,"evidence_matches":up.evidence_matches}))).await;
+                    self.spawn_quarantine_ack_cleanup(&key);
+                }
             }
             Err(e) => {
                 let redacted = crate::logging::redact(&e);
@@ -423,6 +554,92 @@ impl RemoteManager {
                 }
             }
         }
+    }
+
+    /// Explicit user override after a raw download differs from the quarantine evidence.
+    pub async fn force_save_manual_raw(&self, host_id: &str, task_id: &str, seq: u32) -> Result<String, String> {
+        let key = Self::quarantine_key(host_id, task_id, seq);
+        let op_lock = self.session_lock(&format!("quarantine-op:{key}"));
+        let _op_guard = op_lock.lock().await;
+        let _ = self.ensure_evidence_fingerprint(&key).await?;
+        let r = self.quarantine_reviews.read().await.iter().find(|r| r.key == key).cloned().ok_or_else(|| "未找到该隔离待确认记录".to_string())?;
+        if r.status == "recovering" { return Err("该分段正在手动拉回，请等待本次尝试结束".into()); }
+        if r.status != "pending" { return Err("该隔离记录已经处理完成".into()); }
+        if r.raw_download_matches_evidence != Some(false) { return Err("当前没有与隔离证据不一致的待确认下载文件，请先重新手动拉回".into()); }
+        let raw_path = PathBuf::from(r.raw_download_path.clone().ok_or_else(|| "没有待确认的原始下载文件，请重新手动拉回".to_string())?);
+        if !raw_path.is_file() { return Err("待确认的原始下载文件已不存在，请重新手动拉回".into()); }
+        let expected_sha = r.raw_download_sha256.clone().ok_or_else(|| "待确认下载文件缺少指纹记录，请重新手动拉回".to_string())?;
+        let (sha, size) = file_sha256_size(&raw_path).await.map_err(|e| format!("复核待确认下载文件失败：{e}"))?;
+        if !sha.eq_ignore_ascii_case(&expected_sha) || r.raw_download_size != Some(size) {
+            return Err("待确认的下载文件内容已变化，请重新手动拉回".into());
+        }
+        let state = self.state_ref().ok_or_else(|| "App状态不可用".to_string())?;
+        let target = self.recovery_target_path(&state, &r).await?;
+        move_file_into(&raw_path, &target).await.map_err(|e| format!("保存原始下载文件失败：{e}"))?;
+        let (saved_sha, saved_size) = match file_sha256_size(&target).await {
+            Ok(v) => v,
+            Err(e) => { let _ = tokio::fs::remove_file(&target).await; return Err(format!("保存后复核失败：{e}")); }
+        };
+        if saved_sha != sha || saved_size != size {
+            let _ = tokio::fs::remove_file(&target).await;
+            return Err("保存后复核失败：磁盘文件与待确认下载文件指纹不一致".into());
+        }
+        let now = now_ts();
+        let updated = self.transition_review(&key, &["pending"], |x| {
+            x.status = "recovered".into();
+            x.recovered_path = Some(target.display().to_string());
+            x.resolved_at = Some(now);
+            x.last_error = None;
+            x.recovery_mode = Some("manual_raw_forced".into());
+            x.raw_unverified = true;
+            x.recovered_sha256 = Some(saved_sha.clone());
+            x.recovered_size = Some(saved_size);
+            x.evidence_matches = Some(false);
+            x.cleanup_awaiting_confirm = true;
+            x.cleanup_confirmed_at = None;
+            x.source_cleanup_pending = false;
+            x.raw_download_path = None;
+            x.raw_download_sha256 = None;
+            x.raw_download_size = None;
+            x.raw_download_matches_evidence = None;
+        }).await;
+        let Some(up) = updated else {
+            let _ = tokio::fs::remove_file(&target).await;
+            return Err("隔离记录状态已变化，放弃本次强制保存".into());
+        };
+        self.write_recovery_sidecar(&up).await;
+        self.append_controller_event(&task_id, "info", "manual_recovery_saved",
+            &format!("隔离分段 #{} 按用户确认强制保存当前原始下载文件为独立 TS（与隔离证据不一致，未校验）：{}；待确认清理", seq, target.display()),
+            Some(serde_json::json!({"host_id":host_id,"segment":seq,"saved_path":target.display().to_string(),"recovery_mode":"manual_raw_forced","raw_unverified":true,"forced":true,"recovered_size":saved_size,"recovered_sha256":saved_sha,"evidence_matches":false,"cleanup_awaiting_confirm":true}))).await;
+        Ok("已按你的确认保存当前下载文件为原始 .ts（与隔离证据不一致，未校验）；原证据和远端源文件暂时保留，待确认清理".into())
+    }
+
+    /// User confirms cleanup of a manually/raw saved recovery: now ACK/delete the
+    /// remote source and remove local `.bad` evidence once the Agent confirms.
+    pub async fn confirm_quarantine_cleanup(&self, host_id: &str, task_id: &str, seq: u32) -> Result<String, String> {
+        let key = Self::quarantine_key(host_id, task_id, seq);
+        let op_lock = self.session_lock(&format!("quarantine-op:{key}"));
+        let _op_guard = op_lock.lock().await;
+        let r = self.quarantine_reviews.read().await.iter().find(|r| r.key == key).cloned().ok_or_else(|| "未找到该隔离待确认记录".to_string())?;
+        if r.status == "recovering" { return Err("该分段正在手动拉回，请等待本次尝试结束".into()); }
+        if r.status != "recovered" { return Err("该隔离记录尚未保存完成，不能确认清理".into()); }
+        if r.source_cleanup_pending {
+            self.spawn_quarantine_ack_cleanup(&key);
+            return Ok("清理已在进行中，后台会继续重试直到 Agent 确认".into());
+        }
+        if !r.cleanup_awaiting_confirm { return Err("该隔离记录已经处理完成".into()); }
+        let now = now_ts();
+        let updated = self.transition_review(&key, &["recovered"], |x| {
+            x.cleanup_awaiting_confirm = false;
+            x.cleanup_confirmed_at = Some(now);
+            x.source_cleanup_pending = true;
+            x.last_error = None;
+        }).await.ok_or_else(|| "隔离记录状态已变化，请刷新后重试".to_string())?;
+        self.write_recovery_sidecar(&updated).await;
+        self.append_controller_event(&task_id, "info", "manual_raw_cleanup_confirmed",
+            &format!("用户确认清理隔离分段 #{}：开始通知 Agent 删除远端源文件并清理本地隔离证据", seq), None).await;
+        self.spawn_quarantine_ack_cleanup(&key);
+        Ok("已确认清理：正在通知 Agent 删除远端源文件并清理本地隔离证据；后台会重试直到确认".into())
     }
 
     async fn cleanup_recovered_source(&self, key: &str) -> Result<(), String> {
@@ -441,10 +658,11 @@ impl RemoteManager {
             if let Some(up) = self.transition_review(key, &["recovered"], |x| x.source_cleanup_pending = false).await {
                 // Keep the sidecar next to the recovered TS consistent with the durable review
                 // after the Agent confirmed source deletion.
-                if let Some(p) = up.recovered_path.as_deref().filter(|p| !p.is_empty()) {
-                    let side = Path::new(p).with_extension("json");
-                    if let Ok(raw) = serde_json::to_vec_pretty(&up) { let _ = tokio::fs::write(side, raw).await; }
-                }
+                self.write_recovery_sidecar(&up).await;
+                // Raw recoveries keep `.bad` evidence until the remote source deletion is
+                // actually confirmed (or the fallback cleanup is triggered). Validated legacy
+                // recoveries already removed it at save time; removing again is harmless.
+                if !up.cleanup_awaiting_confirm { Self::cleanup_bad(&up).await; }
             }
             Ok(())
         } else {
@@ -487,6 +705,22 @@ impl RemoteManager {
                         }).await.is_some() {
                             self.append_controller_event(&r.task_id, "warn", "manual_recovery_interrupted",
                                 &format!("隔离分段 #{} 上次手动拉回中断，已恢复为待确认状态，可重新发起", r.agent_seq), None).await;
+                        }
+                    }
+                }
+                "recovered" if r.cleanup_awaiting_confirm => {
+                    // User has not clicked "确认清理". Fall back to the existing quarantine
+                    // retention deadline: once reached, proceed with the normal cleanup.
+                    if r.deadline <= now {
+                        if let Some(up) = self.transition_review(&r.key, &["recovered"], |x| {
+                            x.cleanup_awaiting_confirm = false;
+                            x.cleanup_confirmed_at = Some(now);
+                            x.source_cleanup_pending = true;
+                        }).await {
+                            self.write_recovery_sidecar(&up).await;
+                            self.append_controller_event(&r.task_id, "info", "manual_raw_cleanup_auto_due",
+                                &format!("隔离分段 #{} 已原始保存，但用户未在保留期内确认清理；按原保留到期时间自动清理远端源文件与隔离证据", r.agent_seq), None).await;
+                            self.spawn_quarantine_ack_cleanup(&r.key);
                         }
                     }
                 }

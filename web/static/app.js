@@ -4826,28 +4826,65 @@ async function showQuarantineFiles(id) {
     try {
       const r = await api("GET", "api/remote-hosts/" + encodeURIComponent(id) + "/quarantine", undefined, { timeoutMs: 15000 });
       if (!$("#quarantineBox")) return;
-      const active = (r.reviews || []).filter(x => ["pending", "recovering"].includes(x.status));
-      const history = (r.reviews || []).filter(x => !["pending", "recovering"].includes(x.status)).slice(-12).reverse();
+      const needsCleanup = x => x.status === "recovered" && x.cleanup_awaiting_confirm === true;
+      const active = (r.reviews || []).filter(x => ["pending", "recovering"].includes(x.status) || needsCleanup(x));
+      const history = (r.reviews || []).filter(x => !["pending", "recovering"].includes(x.status) && !needsCleanup(x)).slice(-12).reverse();
       let html = '<div class="alert ' + (active.length ? "warn" : "ok") + '"><b>' + (active.length ? "有 " + esc(String(active.length)) + " 个隔离分段等待确认" : "当前没有待确认的隔离分段") + "</b>" +
-        (active.length ? "。不处理将在7天内到期自动销毁；手动拉回可持续重试直到到期，成功保存的独立 .ts 由用户自行保管。" : "。") + "</div>";
-      html += active.map(x => '<div class="card" style="margin-top:10px;padding:12px">' +
-        '<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><b>' + esc((x.display_name || x.anchor_name || "未知直播间")) + ' · 分段 #' + esc(String(x.agent_seq)) + '</b><span class="badge ' + (x.status === "recovering" ? "finalizing" : "interrupted") + '">' + (x.status === "recovering" ? "手动拉回中" : "隔离待确认") + '</span><span class="fill"></span><span class="muted">剩余约 ' + esc(fmtRemain(x.deadline, r.now)) + '</span></div>' +
-        '<div class="muted mt8">' + esc(x.platform || "") + ' · ' + esc(fmtTime(x.started_at)) + ' · ' + esc(fmtSize(Number(x.size_bytes || 0))) + ' · 任务 ' + esc(String(x.task_id).slice(0, 16)) + '…</div>' +
-        '<div class="mt8"><b>失败原因：</b>' + esc(x.message || x.reason || "—") + '　自动尝试 ' + esc(String(x.auto_attempts || 0)) + ' 次（完整性 ' + esc(String(x.integrity_failures || 0)) + '，无进展 ' + esc(String(x.no_progress_failures || 0)) + '）</div>' +
-        '<div class="muted mt8">通知 Agent：' + esc(x.notify_state === "confirmed" ? "已确认并开始7天保护" : x.notify_state === "unsupported" ? "旧版 Agent 不支持，将等旧保留期清理" : x.notify_state === "failed" ? "同步失败，自动重试中" : "待同步") + (x.notified_at ? ' · ' + esc(fmtTime(x.notified_at)) : '') + ' · 手动尝试 ' + esc(String(x.manual_attempts || 0)) + ' 次</div>' +
-        (x.last_error ? '<div class="alert bad mt8">最近一次手动拉回：' + esc(x.last_error) + '</div>' : '') +
-        '<div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:10px"><button class="btn sm" type="button" data-qpull="' + esc(x.task_id) + '" data-qseq="' + esc(String(x.agent_seq)) + '"' + (x.status === "recovering" ? " disabled" : "") + '>' + (x.status === "recovering" ? "正在拉回…" : "拉回并留存 .ts") + '</button><button class="btn sm ghost danger" type="button" data-qdestroy="' + esc(x.task_id) + '" data-qseq="' + esc(String(x.agent_seq)) + '"' + (x.status === "recovering" ? " disabled" : "") + '>销毁远端文件</button></div></div>').join("");
-      html += '<div class="muted mt16" style="font-size:12px">保存规则：手动拉回校验通过后保存为独立 TS，不自动拼入已有 MP4；路径为“录像目录/远程失败文件/主机/平台/主播/日期/原文件前缀_缺段NNN.ts”。校验失败不写入成功目录，可继续重试。</div>';
-      if (history.length) html += '<details class="mt16"><summary>已处理历史（' + history.length + '）</summary>' + history.map(x => '<div class="diag-item"><b>' + esc(x.display_name || x.anchor_name) + ' · 分段 #' + esc(String(x.agent_seq)) + '</b>：' + esc(x.status === "recovered" ? "已恢复保存" : x.status === "destroyed" ? "用户已销毁" : "到期已清理") + (x.recovered_path ? ' · <span class="mono">' + esc(x.recovered_path) + '</span>' : '') + '</div>').join("") + '</details>';
+        (active.length ? "。不处理将在7天内到期自动销毁；手动拉回为原始抢救：不按 Agent 当初登记值验收，下载完整且与隔离证据 SHA-256 一致即保存为独立 .ts（未做播放校验）。原始保存后需确认清理，未确认时将在原保留到期时自动清理。" : "。") + "</div>";
+      const shortSha = v => String(v || "").slice(0, 12);
+      html += active.map(x => {
+        const awaiting = needsCleanup(x);
+        const forcedReady = x.status === "pending" && !!x.raw_download_path && x.raw_download_matches_evidence === false;
+        const rawMode = x.raw_unverified === true;
+        const modeLabel = x.recovery_mode === "manual_raw_forced" ? "强制保存当前下载（与证据不一致，未校验）" : x.recovery_mode === "manual_raw_evidence_matched" ? "原始保存（与隔离证据一致，未校验播放）" : x.recovery_mode === "manual_raw_no_evidence" ? "原始保存（无隔离证据可对照，未校验）" : rawMode ? "原始保存（未校验）" : "已验证恢复";
+        let card = '<div class="card" style="margin-top:10px;padding:12px">' +
+          '<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><b>' + esc((x.display_name || x.anchor_name || "未知直播间")) + ' · 分段 #' + esc(String(x.agent_seq)) + '</b><span class="badge ' + (awaiting ? "completed" : x.status === "recovering" ? "finalizing" : "interrupted") + '">' + (awaiting ? "已原始保存 · 待确认清理" : x.status === "recovering" ? "手动拉回中" : "隔离待确认") + '</span><span class="fill"></span><span class="muted">' + (awaiting ? "确认清理保留至约 " : "剩余约 ") + esc(fmtRemain(x.deadline, r.now)) + '</span></div>' +
+          '<div class="muted mt8">' + esc(x.platform || "") + ' · ' + esc(fmtTime(x.started_at)) + ' · 登记 ' + esc(fmtSize(Number(x.size_bytes || 0))) + ' · 任务 ' + esc(String(x.task_id).slice(0, 16)) + '…</div>' +
+          '<div class="mt8"><b>失败原因：</b>' + esc(x.message || x.reason || "—") + '　自动尝试 ' + esc(String(x.auto_attempts || 0)) + ' 次（完整性 ' + esc(String(x.integrity_failures || 0)) + '，无进展 ' + esc(String(x.no_progress_failures || 0)) + '）</div>';
+        if (awaiting) {
+          card += '<div class="alert ok mt8"><b>' + esc(modeLabel) + '</b><div class="mono mt8">' + esc(x.recovered_path || "") + '</div>' +
+            '<div class="muted mt8">实际保存：' + esc(fmtSize(Number(x.recovered_size || 0))) + '（' + esc(String(x.recovered_size || 0)) + ' 字节） · SHA-256 <span class="mono">' + esc(shortSha(x.recovered_sha256)) + '…</span></div>' +
+            '<div class="muted mt8">隔离证据：' + (x.evidence_sha256 ? esc(fmtSize(Number(x.evidence_size || 0))) + ' · SHA-256 <span class="mono">' + esc(shortSha(x.evidence_sha256)) + '…</span>' : "无") + (x.evidence_matches === true ? ' · <b>与本次下载一致</b>' : x.evidence_matches === false ? ' · <b>与本次下载不一致（已由你确认强制保存）</b>' : ' · 无对照证据') + '</div>' +
+            '<div class="mt8">原证据与远端源文件暂时保留，<b>已保存的 .ts 不会因清理而删除</b>。不点确认时，将在原保留到期时自动清理。</div></div>';
+        } else {
+          card += '<div class="muted mt8">通知 Agent：' + esc(x.notify_state === "confirmed" ? "已确认并开始7天保护" : x.notify_state === "unsupported" ? "旧版 Agent 不支持，将等旧保留期清理" : x.notify_state === "failed" ? "同步失败，自动重试中" : "待同步") + (x.notified_at ? ' · ' + esc(fmtTime(x.notified_at)) : '') + ' · 手动尝试 ' + esc(String(x.manual_attempts || 0)) + ' 次</div>';
+          if (x.evidence_sha256) card += '<div class="muted mt8">隔离证据实际 SHA-256：<span class="mono">' + esc(shortSha(x.evidence_sha256)) + '…</span> · ' + esc(String(x.evidence_size || 0)) + ' 字节</div>';
+          if (x.last_error) card += '<div class="alert bad mt8">最近一次手动拉回：' + esc(x.last_error) + '</div>';
+          if (forcedReady) card += '<div class="alert warn mt8"><b>当前下载与隔离证据不一致，尚未保存为 .ts。</b>新下载 ' + esc(String(x.raw_download_size || 0)) + ' 字节（SHA-256 <span class="mono">' + esc(shortSha(x.raw_download_sha256)) + '…</span>），隔离证据 ' + esc(String(x.evidence_size || 0)) + ' 字节。原证据未被覆盖；如你确认以当前下载为准，可强制保存为未校验原始文件。</div>';
+        }
+        card += '<div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:10px">';
+        if (awaiting) {
+          card += '<button class="btn sm" type="button" data-qcleanup="' + esc(x.task_id) + '" data-qseq="' + esc(String(x.agent_seq)) + '">确认清理</button>';
+        } else {
+          card += '<button class="btn sm" type="button" data-qpull="' + esc(x.task_id) + '" data-qseq="' + esc(String(x.agent_seq)) + '"' + (x.status === "recovering" ? " disabled" : "") + '>' + (x.status === "recovering" ? "正在拉回…" : "拉回并保留 .ts（原始抢救）") + '</button>';
+          if (forcedReady) card += '<button class="btn sm ghost" type="button" data-qforce="' + esc(x.task_id) + '" data-qseq="' + esc(String(x.agent_seq)) + '">仍然保存当前下载文件</button>';
+          card += '<button class="btn sm ghost danger" type="button" data-qdestroy="' + esc(x.task_id) + '" data-qseq="' + esc(String(x.agent_seq)) + '"' + (x.status === "recovering" ? " disabled" : "") + '>销毁远端文件</button>';
+        }
+        return card + '</div></div>';
+      }).join("");
+      html += '<div class="muted mt16" style="font-size:12px">保存规则：手动拉回是原始抢救，不按 Agent 当初登记的大小、时长、哈希验收，只确认下载完整且与本地隔离证据的实际 SHA-256 一致；保存为独立 TS，不自动拼入已有 MP4，也不保证可播放。路径为“录像目录/远程失败文件/主机/平台/主播/日期/原文件前缀_缺段NNN.ts”。没有隔离证据时允许保存但会标注未校验；与证据不一致时默认不保存，需你明确选择“仍然保存当前下载文件”。原始保存后远端源文件与 .bad 证据先保留，确认清理后才删除；未确认则按原保留到期时间自动清理。</div>';
+      if (history.length) html += '<details class="mt16"><summary>已处理历史（' + history.length + '）</summary>' + history.map(x => '<div class="diag-item"><b>' + esc(x.display_name || x.anchor_name) + ' · 分段 #' + esc(String(x.agent_seq)) + '</b>：' + esc(x.status === "recovered" ? (x.raw_unverified ? "已原始保存（未校验）" : "已验证恢复保存") + (x.source_cleanup_pending ? " · 清理远端中" : "") : x.status === "destroyed" ? "用户已销毁" : "到期已清理") + (x.recovered_path ? ' · <span class="mono">' + esc(x.recovered_path) + '</span>' : '') + '</div>').join("") + '</details>';
       const old = $("#oldFilesInline");
       let oldHtml = old ? old.outerHTML : '<div id="oldFilesInline"></div>';
       box.innerHTML = html + oldHtml;
       if (old) { const fresh = $("#oldFilesInline"); if (fresh) fresh.innerHTML = old.innerHTML; }
       $$('#quarantineBox [data-qpull]').forEach(b => b.addEventListener("click", async () => {
-        if (!confirm("确认手动拉回这个隔离分段？将尝试下载并校验，校验通过后保存为独立 .ts；失败后可继续重试。")) return;
+        if (!confirm("确认手动拉回这个隔离分段？\n这是原始抢救：不按 Agent 当初登记的大小、时长、哈希验收；只确认下载完整并与本地隔离证据的实际 SHA-256 一致。\n保存为独立 .ts，未做播放校验；保存成功后远端源文件和证据先保留，需点“确认清理”；未确认则按原保留到期时间自动清理。")) return;
         b.disabled = true; b.textContent = "正在提交…";
         try { const res = await api("POST", "api/remote-hosts/" + encodeURIComponent(id) + "/quarantine/" + encodeURIComponent(b.dataset.qpull) + "/" + encodeURIComponent(b.dataset.qseq) + "/pull", {}, { timeoutMs: 30000 }); toast((res && res.message) || "已开始手动拉回"); paint(); }
-        catch (e) { toast((e && e.message) || "提交失败", true); b.disabled = false; b.textContent = "拉回并留存 .ts"; }
+        catch (e) { toast((e && e.message) || "提交失败", true); b.disabled = false; b.textContent = "拉回并保留 .ts（原始抢救）"; }
+      }));
+      $$('#quarantineBox [data-qforce]').forEach(b => b.addEventListener("click", async () => {
+        if (!confirm("当前下载文件与隔离证据的 SHA-256 不一致。\n仍然把当前下载文件保存为原始 .ts？将标记为“强制保存、未校验”，原证据不会被覆盖；远端源文件和证据仍保留到确认清理。")) return;
+        b.disabled = true; b.textContent = "正在保存…";
+        try { const res = await api("POST", "api/remote-hosts/" + encodeURIComponent(id) + "/quarantine/" + encodeURIComponent(b.dataset.qforce) + "/" + encodeURIComponent(b.dataset.qseq) + "/force-raw", {}, { timeoutMs: 30000 }); toast((res && res.message) || "已保存当前下载文件"); paint(); }
+        catch (e) { toast((e && e.message) || "强制保存失败", true); b.disabled = false; b.textContent = "仍然保存当前下载文件"; }
+      }));
+      $$('#quarantineBox [data-qcleanup]').forEach(b => b.addEventListener("click", async () => {
+        if (!confirm("确认清理该分段？\n将通知 Agent 删除远端源文件，并在 Agent 确认后删除本地 .bad 隔离证据。\n已保存的 .ts 不会被删除。")) return;
+        b.disabled = true; b.textContent = "正在确认…";
+        try { const res = await api("POST", "api/remote-hosts/" + encodeURIComponent(id) + "/quarantine/" + encodeURIComponent(b.dataset.qcleanup) + "/" + encodeURIComponent(b.dataset.qseq) + "/cleanup", {}, { timeoutMs: 30000 }); toast((res && res.message) || "已确认清理"); loadRemoteHosts(); paint(); }
+        catch (e) { toast((e && e.message) || "确认清理失败", true); b.disabled = false; b.textContent = "确认清理"; }
       }));
       $$('#quarantineBox [data-qdestroy]').forEach(b => b.addEventListener("click", async () => {
         if (!confirm("确认销毁该隔离分段的远程源文件？只销毁这一个分段，不删除其他未确认文件。\n销毁后不可恢复，本地隔离证据同步清理。")) return;
