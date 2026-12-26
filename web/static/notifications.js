@@ -6,6 +6,7 @@ export function createNotificationsUi(env) {
   if (!topbar) throw new Error("topbar missing");
   let data = { active: [], history: [], summary: { high: 0, medium: 0, active: 0, unread: 0 }, low_seq: 0 };
   let lowCursor = 0;
+  let lowEpoch = "";
   let firstPoll = true;
   let polling = false;
   let pollAgain = false;
@@ -303,6 +304,17 @@ export function createNotificationsUi(env) {
       const res = await api("GET", "api/notifications" + qs);
       if (!res || !res.ok) return;
       const seq = Number(res.low_seq) || 0;
+      const epoch = String(res.low_epoch || "");
+      // The low-priority queue lives in memory. If the App service restarted,
+      // low_seq starts again from 0; discard the stale cursor and re-fetch
+      // once with after_low=0 so new one-shot feedback is not silently missed.
+      if (!firstPoll && epoch && lowEpoch && epoch !== lowEpoch) {
+        lowCursor = 0;
+        lowEpoch = epoch;
+        pollAgain = true;
+        return;
+      }
+      if (epoch) lowEpoch = epoch;
       const lows = Array.isArray(res.lows) ? res.lows : [];
       const active = Array.isArray(res.active) ? res.active : [];
       const mediums = active.filter(r => r.priority === "medium");
@@ -312,15 +324,19 @@ export function createNotificationsUi(env) {
           pushLow({ title: item.title, message: item.message, source: item.component || item.source || "通知测试", test: item.test === true, timeout: 3000 });
         }
         for (const rec of mediums) {
-          const seenAt = mediumSeen.get(rec.id);
-          if (seenAt === rec.updated_at) continue;
-          mediumSeen.set(rec.id, rec.updated_at);
+          // State notifications refresh their text in place (updated_at changes).
+          // Only a new record or a new explicit occurrence re-pops the medium toast.
+          const occurrence = Number(rec.occurrence_count) || 1;
+          const seenOccurrence = mediumSeen.get(rec.id);
+          if (seenOccurrence === occurrence) continue;
+          mediumSeen.set(rec.id, occurrence);
           showMediumToast(rec);
         }
       } else {
         // 首次加载把已存在的待处理中通知记为已见过，避免刷新页面时全部重新弹出；
-        // 之后新出现或同一事由再次发生（updated_at 改变）才弹右上角提示。
-        for (const rec of mediums) mediumSeen.set(rec.id, rec.updated_at);
+        // 之后只有新通知 id 或 occurrence_count 增加（新一次显式发生）才弹右上角提示；
+        // 同一活跃通知仅文案/统计更新（updated_at 改变）时只静默刷新抽屉内容。
+        for (const rec of mediums) mediumSeen.set(rec.id, Number(rec.occurrence_count) || 1);
       }
       lowCursor = Math.max(lowCursor, seq);
       firstPoll = false;

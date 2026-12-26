@@ -48,6 +48,11 @@ pub async fn index_html() -> Response {
 
 fn task_json(state: &AgentState, t: &AgentTaskView) -> Value {
     let dir = state.paths.recordings.join(&t.id);
+    let acked_count = t.segments.iter().filter(|s| s.acked).count();
+    let destroyed_count = t.segments.iter().filter(|s| s.destroyed).count();
+    let quarantine_count = t.segments.iter().filter(|s| s.quarantine.is_some()).count();
+    let unacked_count = t.segments.len().saturating_sub(acked_count);
+    let segment_bytes: u64 = t.segments.iter().map(|s| s.size_bytes).sum();
     let mut parts = 0u32;
     let mut dir_bytes = 0u64;
     let mut current_bytes = 0u64;
@@ -69,6 +74,10 @@ fn task_json(state: &AgentState, t: &AgentTaskView) -> Value {
     json!({"id":t.id,"status":t.status,"stop_reason":t.stop_reason,"last_error":t.last_error,
         "started_at":t.started_at,"ended_at":t.ended_at,"updated_at":t.updated_at,"pid":t.ffmpeg_pid,
         "segment_secs":t.segment_secs,"segment_count":t.segments.len(),"disk_parts":parts,
+        "acked_count":acked_count,"destroyed_count":destroyed_count,"unacked_count":unacked_count,
+        "quarantine_count":quarantine_count,"segment_bytes":segment_bytes,
+        "expired_at":t.expired_at,"expiry_reason":t.expiry_reason,
+        "expired_segments":t.expired_segments,"expired_bytes":t.expired_bytes,
         "current_part_bytes":current_bytes,"task_dir_bytes":dir_bytes,"last_growth_at":newest,
         "stop_requested":matches!(t.status.as_str(),"starting"|"stopping"),
         "room_id":t.room_id,"platform":t.platform,"room_key":t.room_key,"anchor_name":t.anchor_name,"display_name":t.display_name})

@@ -439,7 +439,11 @@ impl RemoteManager {
                 self.append_component_log(id, "building", 5, "正在准备升级包");
                 let manager = self.clone();
                 let hid = id.to_string();
-                tokio::spawn(async move { manager.run_agent_upgrade(hid).await });
+                tokio::spawn(async move {
+                    if manager.run_agent_upgrade(hid.clone()).await {
+                        manager.announce_upgrade_success(&hid).await;
+                    }
+                });
                 Ok(format!("已通知远程 Agent 从 GitHub 自行更新到 {}，可关闭或刷新页面，升级进度会显示在主机卡片", latest))
             }
             "update_components" => {
@@ -529,6 +533,39 @@ impl RemoteManager {
         self.append_component_log(id, state, progress, &message);
     }
 
+    /// One-shot low-priority feedback for a completed upgrade job. Low-priority
+    /// items are delivered by the notification poll cursor exactly once; they
+    /// are never derived again from the persistent `upgrade_state` on page render.
+    async fn announce_upgrade_success(self: &Arc<Self>, id: &str) {
+        let Some(state) = self.state_ref() else { return };
+        let detail = self
+            .upgrades
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(id)
+            .and_then(|u| u.message.clone())
+            .filter(|m| !m.trim().is_empty())
+            .unwrap_or_else(|| "组件更新完成".into());
+        let name = self
+            .host_by_id(id)
+            .await
+            .map(|h| h.name.trim().to_string())
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| id.to_string());
+        let message = format!("远程主机「{name}」组件更新完成：{}", detail.trim());
+        let input = crate::notifications::PublishInput {
+            source: Some("remote".into()),
+            kind: "components.updated".into(),
+            key: Some(format!("low:upgrade-success:{}", now_ts())),
+            title: Some(format!("远程主机组件已更新 · {name}")),
+            message: Some(message),
+            ..Default::default()
+        };
+        if let Err(e) = state.notifications.publish(input) {
+            tracing::warn!(target: "liverecsync::remote", host_id = id, error = %e, "发布组件更新成功轻提示失败");
+        }
+    }
+
     pub(crate) fn append_component_log(&self, id: &str, state: &str, progress: u8, message: &str) {
         let path = self.store.logs_dir.join(format!("components-{id}.log"));
         let line = format!(
@@ -548,13 +585,13 @@ impl RemoteManager {
 
     /// Background Agent update job: ask the Agent to download and verify the public GitHub Release
     /// binary itself, then wait for the restarted Agent to report the target version.
-    pub(crate) async fn run_agent_upgrade(self: &Arc<Self>, id: String) {
+    pub(crate) async fn run_agent_upgrade(self: &Arc<Self>, id: String) -> bool {
         let target = self.latest_agent_target();
         let (client, _, _) = match self.client_for_host(&id).await {
             Ok(v) => v,
             Err(e) => {
                 self.set_upgrade_status(&id, "failed", 30, format!("连接远程主机失败：{e}"));
-                return;
+                return false;
             }
         };
         let url = self.latest_agent_asset_url();
@@ -564,14 +601,14 @@ impl RemoteManager {
                 "（当前 Agent 可能低于 1.0.26，不支持 GitHub 自更新接口；请手动执行新版 install.sh 一次）"
             } else { "" };
             self.set_upgrade_status(&id, "failed", 50, format!("请求 Agent 自更新失败：{e}{hint}"));
-            return;
+            return false;
         }
         self.set_upgrade_status(&id, "verifying", 85, "远程 Agent 正在校验新版并热重启，等待新版本心跳…");
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(240);
         loop {
             if tokio::time::Instant::now() >= deadline {
                 self.set_upgrade_status(&id, "failed", 85, "240 秒内未检测到新 Agent 上线；请查看远程主机 agent.log / components-update.json");
-                return;
+                return false;
             }
             tokio::time::sleep(std::time::Duration::from_secs(3)).await;
             let ok = if let Ok((client, _, _)) = self.client_for_host(&id).await {
@@ -582,7 +619,7 @@ impl RemoteManager {
             } else { false };
             if ok {
                 self.set_upgrade_status(&id, "success", 100, format!("Agent 已成功升级到 {}，运行中的录制任务已自动接管", target));
-                return;
+                return true;
             }
         }
     }
@@ -590,9 +627,8 @@ impl RemoteManager {
     pub(crate) async fn run_components_update(self: &Arc<Self>, id: String, selected: Vec<String>) {
         let mut remaining: Vec<String> = selected.clone();
         if remaining.iter().any(|c| c == "agent") {
-            self.run_agent_upgrade(id.clone()).await;
-            let state = self.upgrades.lock().unwrap_or_else(|e| e.into_inner()).get(&id).map(|u| u.state.clone()).unwrap_or_default();
-            if state != "success" {
+            let ok = self.run_agent_upgrade(id.clone()).await;
+            if !ok {
                 return;
             }
             remaining.retain(|c| c != "agent");
@@ -602,6 +638,7 @@ impl RemoteManager {
         if remaining.iter().any(|c| c == "ffmpeg") { ordered.push("ffmpeg".into()); }
         if remaining.iter().any(|c| c == "hysteria") { ordered.push("hysteria".into()); }
         if ordered.is_empty() {
+            self.announce_upgrade_success(&id).await;
             return;
         }
         self.set_upgrade_status(&id, "verifying", 55, format!("Agent 阶段完成，正在请求远程主机更新：{}", ordered.join(" → ")));
@@ -641,6 +678,7 @@ impl RemoteManager {
                             }
                         }
                         self.set_upgrade_status(&id, "success", 100, st.message.unwrap_or_else(|| "组件更新完成".into()));
+                        self.announce_upgrade_success(&id).await;
                         return;
                     }
                     if st.state == "failed" {

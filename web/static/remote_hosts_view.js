@@ -143,18 +143,19 @@ function remoteHostCardHtml(h) {
   const warningKey = "upgrade:" + id + ":" + upState + ":" + String(h.upgrade_message || "") + ":" + String(h.upgrade_updated_at || "");
   const upgradeBanner = upActive
     ? '<div class="alert info remote-upgrade-banner"><b>组件更新中 ' + esc(String(h.upgrade_progress || 0)) + '%：</b>' + esc(String(h.upgrade_message || "")) + "</div>"
-    : (upState === "failed" || upState === "success"
+    : (upState === "failed"
       ? (isRemoteWarningDismissed(warningKey)
         ? ""
-        : '<div class="alert ' + (upState === "failed" ? "bad" : "ok") + ' remote-upgrade-banner dismissible"><span><b>' + (upState === "failed" ? "组件更新失败：" : "组件更新完成：") + '</b>' + esc(String(h.upgrade_message || (upState === "failed" ? "未知错误" : "已是最新版本"))) + '</span><button type="button" class="alert-x" data-dismiss-remote-warning="upgrade" data-warning-key="' + esc(warningKey) + '" aria-label="关闭这条提示" title="关闭提示">&times;</button></div>')
+        : '<div class="alert bad remote-upgrade-banner dismissible"><span><b>组件更新失败：</b>' + esc(String(h.upgrade_message || "未知错误")) + '</span><button type="button" class="alert-x" data-dismiss-remote-warning="upgrade" data-warning-key="' + esc(warningKey) + '" aria-label="关闭这条提示" title="关闭提示">&times;</button></div>')
       : "");
-  return '<article class="card remote-host-card' + (st === "offline" ? " offline" : "") + '" data-host-id="' + esc(id) + '" data-version-warning="' + esc(versionBadge || "") + '" data-version-key="' + esc(versionDismissKey) + '" data-upgrade-state="' + esc(upState) + '" data-upgrade-key="' + esc(upState === "failed" || upState === "success" ? warningKey : "") + '" data-upgrade-message="' + esc(String(h.upgrade_message || "")) + '">' +
+  return '<article class="card remote-host-card' + (st === "offline" ? " offline" : "") + '" data-host-id="' + esc(id) + '" data-version-warning="' + esc(versionBadge || "") + '" data-version-key="' + esc(versionDismissKey) + '" data-upgrade-state="' + esc(upState) + '" data-upgrade-key="' + esc(upState === "failed" ? warningKey : "") + '" data-upgrade-message="' + esc(String(h.upgrade_message || "")) + '">' +
     '<div class="remote-host-top">' +
       '<div><div class="remote-host-name">' + esc(h.name || "未命名主机") + '</div>' +
       '<div class="mono muted">' + esc(h.public_host || "—") + ":" + esc(String(h.listen_port || "")) + " · UDP " + esc(String(h.hop_start || "")) + "–" + esc(String(h.hop_end || "")) + "</div></div>" +
       '<div class="remote-state-wrap"><span class="badge ' + esc(REMOTE_STATUS_CLASS[st] || "unknown") + '">' + esc(h.state_label || REMOTE_STATUS_TEXT[st] || st) + "</span>" +
       (h.deleting ? '<span class="badge finalizing">删除收尾</span>' : "") + "</div>" +
     "</div>" +
+    upgradeBanner +
     '<div class="remote-quick">' +
       '<div><span class="muted">录制名额</span><b>' + esc(String(active)) + " / " + esc(String(h.max_recordings)) + "</b></div>" +
       '<div><span class="muted">Brutal</span><b>' + esc(String(h.brutal_mbps)) + " Mbps</b></div>" +

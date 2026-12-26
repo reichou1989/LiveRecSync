@@ -106,6 +106,7 @@ fn api_routes() -> Router<Arc<AppState>> {
         .route("/onboarding/restart", post(onboarding_restart))
         .route("/ffmpeg", get(ffmpeg_info))
         .route("/system", get(system_info))
+        .route("/app-time", get(app_time))
 }
 
 fn static_routes() -> Router<Arc<AppState>> {
@@ -766,6 +767,16 @@ async fn notifications_catalog() -> Json<Value> {
         "schema": crate::notifications::NOTIFICATION_SCHEMA,
         "policy_note": "优先级由通知模块按事件类型统一裁定；外部未登记组件的高优先级建议最多按中优先级处理。",
         "groups": crate::notifications::NotificationService::catalog(),
+    }))
+}
+
+async fn app_time() -> Json<Value> {
+    let local_now = chrono::Local::now();
+    Json(json!({
+        "ok": true,
+        "now": chrono::Utc::now().timestamp(),
+        "timezone_offset_minutes": local_now.offset().local_minus_utc() / 60,
+        "timezone_name": local_now.format("%Z").to_string(),
     }))
 }
 

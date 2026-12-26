@@ -390,7 +390,6 @@ const state = {
   remoteError: "",
   remoteBusy: new Set(),
   dismissedRemoteWarnings: {},
-  seenRemoteToasts: {},
   localHysteriaResetBusy: false,
   localHysteriaCheckedAt: 0,
   localHysteriaCheckResult: "",
@@ -4086,31 +4085,45 @@ function isRemoteWarningDismissed(key) {
   return state.dismissedRemoteWarnings[key] === true;
 }
 
+const REMOTE_WARNING_STORE = "lr-remote-dismissed-warnings-v1";
+const REMOTE_WARNING_STORE_MAX = 100;
+
+function loadRemoteWarningDismissals() {
+  try {
+    const raw = localStorage.getItem(REMOTE_WARNING_STORE);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    const out = {};
+    Object.keys(parsed).slice(-REMOTE_WARNING_STORE_MAX).forEach(k => {
+      if (typeof k === "string" && k.length > 0 && k.length <= 400 && parsed[k] === true) out[k] = true;
+    });
+    return out;
+  } catch (_) {
+    return {};
+  }
+}
+
+function saveRemoteWarningDismissals() {
+  try {
+    const keys = Object.keys(state.dismissedRemoteWarnings || {}).filter(k => state.dismissedRemoteWarnings[k] === true);
+    const keep = keys.slice(-REMOTE_WARNING_STORE_MAX);
+    const out = {};
+    keep.forEach(k => { out[k] = true; });
+    state.dismissedRemoteWarnings = out;
+    localStorage.setItem(REMOTE_WARNING_STORE, JSON.stringify(out));
+  } catch (_) {
+    // localStorage unavailable: keep in-memory dismissals for this page session.
+  }
+}
+
 function dismissRemoteWarning(btn) {
   const kind = btn && btn.dataset ? btn.dataset.dismissRemoteWarning : "";
   const key = btn && btn.dataset ? (btn.dataset.warningKey || "") : "";
   if (key) state.dismissedRemoteWarnings[key] = true;
   else if (kind === "old-files" && btn.dataset.hostId) state.dismissedRemoteWarnings["old-files:" + btn.dataset.hostId] = true;
+  saveRemoteWarningDismissals();
   if (state.view === "remote") renderRemoteHosts();
-}
-
-function notifyRemoteStatusToasts() {
-  const cards = document.querySelectorAll("#remoteHostGrid .remote-host-card[data-version-warning]");
-  cards.forEach(card => {
-    const upState = card.getAttribute("data-upgrade-state") || "";
-    const upKey = card.getAttribute("data-upgrade-key") || "";
-    const upMsg = card.getAttribute("data-upgrade-message") || "";
-    // 版本提示与更新失败由通知模块统一管理；这里只保留更新成功的一次性低优先级反馈。
-    if (upState === "success" && upKey && !state.seenRemoteToasts["toast:" + upKey]) {
-      state.seenRemoteToasts["toast:" + upKey] = true;
-      const hostId = card.getAttribute("data-host-id") || "";
-      const h = hostById(hostId);
-      const hostName = (h && h.name) || hostId || "远程主机";
-      const detail = upMsg.trim();
-      toast(detail ? "远程主机「" + hostName + "」组件更新完成：" + detail : "远程主机「" + hostName + "」组件已更新完成", false,
-        { title: "远程主机组件已更新 · " + hostName, source: "远程主机", key: "components-updated:" + upKey, timeout: 5000, kind: "components.updated" });
-    }
-  });
 }
 
 function renderRemoteOnboarding() {
@@ -4325,7 +4338,6 @@ function renderRemoteHosts(force) {
   desired.forEach((el, index) => {
     if (box.children[index] !== el) box.insertBefore(el, box.children[index] || null);
   });
-  notifyRemoteStatusToasts();
   const empty = $("#remoteEmpty");
   if (empty) empty.hidden = list.length > 0;
   if (!list.length) {
@@ -4648,12 +4660,13 @@ function showAgentPanel(id) {
         target = base + "manifest";
       } else {
         const [pathOnly, query] = rawPath.split("?", 2);
-        const allowed = ["tasks", "tasks/events", "tasks/detail", "tasks/app-events", "logs/sources", "logs", "files", "settings", "logs/clear", "logs/save"];
+        const allowed = ["app-time", "tasks", "tasks/events", "tasks/detail", "tasks/app-events", "logs/sources", "logs", "files", "settings", "logs/clear", "logs/save"];
         const allowedMethod = (method === "GET" && pathOnly !== "logs/clear")
           || (method === "PUT" && pathOnly === "settings")
           || (method === "POST" && (pathOnly === "logs/clear" || pathOnly === "logs/save"));
         if (!allowed.includes(pathOnly) || !allowedMethod) throw new Error("面板接口不在允许范围");
-        if (pathOnly === "tasks/app-events") target = "api/remote-hosts/" + encodeURIComponent(id) + "/task-journal" + (query ? "?" + query : "");
+        if (pathOnly === "app-time") target = "api/app-time";
+        else if (pathOnly === "tasks/app-events") target = "api/remote-hosts/" + encodeURIComponent(id) + "/task-journal" + (query ? "?" + query : "");
         else if (pathOnly === "logs/save") target = "api/remote-hosts/" + encodeURIComponent(id) + "/save-logs";
         else target = base + "api/" + pathOnly + (query ? "?" + query : "");
       }
@@ -5243,6 +5256,7 @@ window.addEventListener("scroll", () => { if (onboardingTourIsActive()) onboardi
 /* ------------------------------ 启动 ------------------------------ */
 
 function boot() {
+  state.dismissedRemoteWarnings = loadRemoteWarningDismissals();
   notificationsUi = createNotificationsUi({
     $, esc, api, fmtTime,
     navigate: navigateNotificationAction,

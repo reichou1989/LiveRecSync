@@ -411,7 +411,15 @@ async fn task_journal(State(state): State<Arc<AppState>>, Path(id): Path<String>
     let mut events: Vec<Value> = std::fs::read_to_string(path).unwrap_or_default().lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()).collect();
     if events.len() > 1000 { events = events.split_off(events.len() - 1000); }
     let reviews: Vec<_> = state.remote.quarantine_reviews().await.into_iter().filter(|r| r.host_id == id && r.task_id == task_id).collect();
-    Json(json!({"ok":true,"task_id":task_id,"events":events,"reviews":reviews})).into_response()
+    let local_now = chrono::Local::now();
+    let timezone_offset_minutes = local_now.offset().local_minus_utc() / 60;
+    let timezone_name = local_now.format("%Z").to_string();
+    Json(json!({
+        "ok": true, "task_id": task_id, "events": events, "reviews": reviews,
+        "app_timezone_offset_minutes": timezone_offset_minutes,
+        "app_timezone_name": timezone_name,
+        "server_now": chrono::Utc::now().timestamp()
+    })).into_response()
 }
 
 async fn pull_quarantine(State(state): State<Arc<AppState>>, Path((id, task_id, seq)): Path<(String, String, u32)>) -> Response {

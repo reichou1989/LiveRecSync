@@ -135,6 +135,9 @@ pub struct NotificationSnapshot {
     pub summary: NotificationSummary,
     pub lows: Vec<EphemeralNotification>,
     pub low_seq: u64,
+    /// Identifies one App process lifetime for the in-memory low-priority queue.
+    /// A restart resets `low_seq`, so clients must reset their low cursor when this changes.
+    pub low_epoch: String,
     pub history_retention_days: i64,
     pub history_max_records: usize,
 }
@@ -242,7 +245,7 @@ const POLICIES: &[EventPolicy] = &[
         "远程主机重新上线并恢复正常连接，本机兜底已结束。", None, None, false, false, false, "恢复类中性信息；原中优先级通知同时自动进入历史。"),
     policy!("logs.saved", "logs", "日志与保存", "low", "日志已保存",
         "日志包已脱敏并保存到录像目录的 Logs 文件夹。", None, None, false, false, false, "日志保存或清理成功反馈，不进入通知中心。"),
-    policy!("components.updated", "components", "远程组件", "low", "组件更新完成",
+    policy!("components.updated", "remote", "远程主机", "low", "组件更新完成",
         "远程主机组件已更新完成。", None, None, false, false, false, "更新成功的瞬时反馈；更新失败属于中优先级。"),
 ];
 
@@ -372,6 +375,7 @@ struct Inner {
 
 pub struct NotificationService {
     file: PathBuf,
+    low_epoch: String,
     inner: StdMutex<Inner>,
 }
 
@@ -391,6 +395,7 @@ impl NotificationService {
         }
         let service = Arc::new(Self {
             file,
+            low_epoch: uuid::Uuid::new_v4().simple().to_string(),
             inner: StdMutex::new(Inner { initialized_at: persisted.initialized_at, records: persisted.records, ack_suppressed: persisted.ack_suppressed, low_seq: 0, lows: Vec::new() }),
         });
         service.lock_housekeep(now);
@@ -560,7 +565,7 @@ impl NotificationService {
             Some(cursor) => inner.lows.iter().filter(|l| l.seq > cursor).map(|l| l.item.clone()).collect(),
             None => Vec::new(),
         };
-        NotificationSnapshot { ok: true, now, active, history, summary: NotificationSummary { high: highs, medium: mediums, active: highs + mediums, unread, highest }, lows, low_seq: inner.low_seq,
+        NotificationSnapshot { ok: true, now, active, history, summary: NotificationSummary { high: highs, medium: mediums, active: highs + mediums, unread, highest }, lows, low_seq: inner.low_seq, low_epoch: self.low_epoch.clone(),
             history_retention_days: HISTORY_RETENTION_DAYS, history_max_records: HISTORY_MAX_RECORDS }
     }
 
@@ -1025,6 +1030,51 @@ mod tests {
         let mut empty = input("plugin.empty", "plugin:empty");
         empty.source = Some("external.plugin".into()); empty.title = Some(" ".into()); empty.message = Some(" ".into());
         assert!(svc.publish(empty).is_err());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn state_refresh_updates_content_without_raising_occurrence_count() {
+        let (svc, root) = service("state-vs-event");
+        let mut first = normalize(input("remote.host_offline", "host:h1:offline")).unwrap();
+        first.message = "连续 1 次心跳失败".into();
+        let mut second = first.clone();
+        second.message = "连续 2 次心跳失败".into();
+        let mut inner = svc.inner.lock().unwrap();
+        let created = NotificationService::upsert_locked(&mut inner, &first, false, 100).unwrap();
+        assert_eq!(created.occurrence_count, 1);
+        let updated = NotificationService::upsert_locked(&mut inner, &second, false, 200).unwrap();
+        assert_eq!(updated.id, created.id);
+        assert_eq!(updated.message, "连续 2 次心跳失败");
+        assert_eq!(updated.occurrence_count, 1, "state refresh must stay silent for medium toasts");
+        assert_eq!(updated.updated_at, 200);
+        let explicit = NotificationService::upsert_locked(&mut inner, &second, true, 300).unwrap();
+        assert_eq!(explicit.occurrence_count, 2, "explicit event occurrence must re-alert once");
+        drop(inner);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn low_epoch_changes_on_restart_and_upgrade_success_is_ephemeral_low() {
+        let (svc, root) = service("low-epoch");
+        let first_epoch = svc.snapshot(None).low_epoch;
+        assert!(!first_epoch.is_empty());
+        let reloaded = NotificationService::load_or_create(&root).unwrap();
+        let second_epoch = reloaded.snapshot(None).low_epoch;
+        assert_ne!(first_epoch, second_epoch, "restart must invalidate old low-priority cursors");
+
+        let out = reloaded.publish(PublishInput {
+            source: Some("remote".into()), kind: "components.updated".into(), key: Some("low:upgrade-success:demo:1".into()),
+            title: Some("远程主机组件已更新 · 演示主机".into()),
+            message: Some("远程主机「演示主机」组件更新完成：Agent 已成功升级到 1.3.1".into()),
+            ..Default::default()
+        }).unwrap();
+        assert!(!out.persistent);
+        assert_eq!(out.notification["priority"], "low");
+        assert_eq!(out.notification["component"], "远程主机");
+        let snap = reloaded.snapshot(Some(0));
+        assert_eq!(snap.lows.len(), 1);
+        assert!(snap.active.is_empty() && snap.history.is_empty(), "success feedback must not enter the notification center");
         let _ = fs::remove_dir_all(root);
     }
 }
